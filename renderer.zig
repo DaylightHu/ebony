@@ -18,7 +18,6 @@ pub fn initScreen(io: std.Io) !void {
     var buffer: [32]u8 = undefined;
     var writer = std.Io.File.stdout().writerStreaming(io, &buffer);
     try writer.interface.print("\x1b[?1049h\x1b[?25h", .{});
-    // try writer.interface.print("\x1b[2J\x1b[H", .{});
     try writer.flush();
 }
 
@@ -43,14 +42,15 @@ pub fn drawNodes(io: std.Io, nodes: []const *Node) !void {
 
         const inner_width: usize = @intCast(box.width - 2);
         const inner_height: usize = @intCast(box.height - 2);
-
+        // 绘制顶框
         // Draw top border
         try writer.interface.print("\x1b[{d};{d}H\u{250C}", .{ top, left });
         for (0..inner_width) |_| {
             try writer.interface.print("\u{2500}", .{});
         }
         try writer.interface.print("\u{2510}", .{});
-
+        
+        // 绘制侧边框
         // Draw side border
         for (0..inner_height) |i| {
             const offset: i16 = @intCast(i);
@@ -62,7 +62,8 @@ pub fn drawNodes(io: std.Io, nodes: []const *Node) !void {
             }
             try writer.interface.print("\x1b[{d};{d}H\u{2502}", .{ row, right });
         }
-
+        
+        // 绘制底框
         // Draw bottom border
         try writer.interface.print("\x1b[{d};{d}H\u{2514}", .{ bottom, left });
         for (0..inner_width) |_| {
