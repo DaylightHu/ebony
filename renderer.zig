@@ -1,5 +1,6 @@
 const std = @import("std");
 const graph = @import("graph.zig");
+
 const Position = graph.Position;
 const Node = graph.Node;
 

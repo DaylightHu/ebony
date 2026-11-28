@@ -11,7 +11,14 @@ fn processKeyPress(key: u8, nodes: *std.ArrayList(*Node), allocator: std.mem.All
         'l' => cursor.*.x += 1,
         'j' => cursor.*.y -= 1,
         'k' => cursor.*.y += 1,
-        'x' => try graph.createNode(nodes, allocator, cursor.*),
+        'x' => {
+            graph.createNode(nodes, allocator, cursor.*) catch |err| {
+                if (err == error.NodeOverlap) {} else {
+                    return err;
+                }
+            };
+        },
+
         'q' => return true,
         else => {},
     }
