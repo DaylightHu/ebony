@@ -1,0 +1,55 @@
+const std = @import("std");
+const graph = @import("graph.zig");
+const renderer = @import("renderer.zig");
+
+const Node = graph.Node;
+const Position = graph.Position;
+
+fn processKeyPress(key: u8, nodes: *std.ArrayList(*Node), allocator: std.mem.Allocator, cursor: *Position) !bool {
+    switch (key) {
+        'h' => cursor.*.x -= 1,
+        'l' => cursor.*.x += 1,
+        'j' => cursor.*.y -= 1,
+        'k' => cursor.*.y += 1,
+        'x' => try graph.createNode(nodes, allocator, cursor.*),
+        'q' => return true,
+        else => {},
+    }
+    return false;
+}
+
+pub fn main(init: std.process.Init) !void {
+    const fd = std.Io.File.stdin().handle;
+    const original = try std.posix.tcgetattr(fd);
+    var modified = original;
+    modified.lflag.ICANON = false;
+    modified.lflag.ECHO = false;
+    modified.cc[@backingInt(std.posix.V.MIN)] = 1;
+    modified.cc[@backingInt(std.posix.V.TIME)] = 0;
+    try std.posix.tcsetattr(fd, .NOW, modified);
+    defer std.posix.tcsetattr(fd, .NOW, original) catch {};
+
+    const io = init.io;
+    var buffer: [64]u8 = undefined;
+    var reader = std.Io.File.stdin().reader(io, &buffer);
+
+    const allocator = init.gpa;
+    var nodes: std.ArrayList(*Node) = .empty;
+    defer {
+        for (nodes.items) |node| {
+            allocator.destroy(node);
+        }
+        nodes.deinit(allocator);
+    }
+
+    var cursor: graph.Position = .{ .x = 0, .y = 0 };
+    try renderer.initScreen(io);
+    defer renderer.deinitScreen(io) catch {};
+
+    while (true) {
+        try renderer.drawNodes(io, nodes.items);
+        try renderer.moveCursor(io, cursor);
+        const key = try reader.interface.takeByte();
+        if (try processKeyPress(key, &nodes, allocator, &cursor)) break;
+    }
+}
