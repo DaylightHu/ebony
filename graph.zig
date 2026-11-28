@@ -68,9 +68,8 @@ pub fn createNode(nodes: *std.ArrayList(*Node), allocator: std.mem.Allocator, cu
     
     
     const node = try allocator.create(Node);
-    node.* = .{
-        .name = "New Node",
-        .pos = cursor,
-    };
+    errdefer allocator.destroy(node);
+    
+    node.* = tempNode;
     try nodes.append(allocator, node);
 }

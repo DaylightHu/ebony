@@ -54,7 +54,7 @@ pub fn main(init: std.process.Init) !void {
     defer renderer.deinitScreen(io) catch {};
 
     while (true) {
-        try renderer.drawNodes(io, nodes.items);
+        try renderer.drawNodes(io, nodes.items, cursor);
         try renderer.moveCursor(io, cursor);
         const key = try reader.interface.takeByte();
         if (try processKeyPress(key, &nodes, allocator, &cursor)) break;
