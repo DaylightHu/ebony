@@ -107,10 +107,18 @@ pub fn drawNodes(io: std.Io, nodes: []const *Node, cursor: Position) !void {
 }
 
 pub fn moveCursor(io: std.Io, cursor: Position) !void {
-    var buffer: [32]u8 = undefined;
+    var buffer: [16]u8 = undefined;
     var writer = std.Io.File.stdout().writerStreaming(io, &buffer);
 
     const pos: Position = transform(cursor);
     try writer.interface.print("\x1b[{d};{d}H", .{ pos.y, pos.x });
+    try writer.flush();
+}
+
+pub fn setCursorStyle(io: std.Io, style: u8) !void {
+    var buffer: [8]u8 = undefined;
+    var writer = std.Io.File.stdout().writerStreaming(io, &buffer);
+    
+    try writer.interface.print("\x1b[{d} q", .{style});
     try writer.flush();
 }

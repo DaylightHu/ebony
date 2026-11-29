@@ -1,9 +1,11 @@
 const std = @import("std");
 const graph = @import("graph.zig");
 const renderer = @import("renderer.zig");
+const mode = @import("mode.zig");
 
 const Node = graph.Node;
 const Position = graph.Position;
+const Mode = mode.Mode;
 
 fn processKeyPress(key: u8, nodes: *std.ArrayList(*Node), allocator: std.mem.Allocator, cursor: *Position) !bool {
     switch (key) {
@@ -11,6 +13,7 @@ fn processKeyPress(key: u8, nodes: *std.ArrayList(*Node), allocator: std.mem.All
         'l' => cursor.*.x += 1,
         'j' => cursor.*.y -= 1,
         'k' => cursor.*.y += 1,
+
         'x' => {
             graph.createNode(nodes, allocator, cursor.*) catch |err| {
                 if (err == error.NodeOverlap) {} else {
@@ -48,7 +51,9 @@ pub fn main(init: std.process.Init) !void {
         }
         nodes.deinit(allocator);
     }
-
+    
+    var currentmode: Mode = .graph; 
+    
     var cursor: graph.Position = .{ .x = 0, .y = 0 };
     try renderer.initScreen(io);
     defer renderer.deinitScreen(io) catch {};
