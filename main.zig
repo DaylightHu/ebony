@@ -2,6 +2,7 @@ const std = @import("std");
 const graph = @import("graph.zig");
 const renderer = @import("renderer.zig");
 const mode = @import("mode.zig");
+const input = @import("input.zig");
 
 const Node = graph.Node;
 const Position = graph.Position;
@@ -75,7 +76,9 @@ pub fn main(init: std.process.Init) !void {
         try renderer.clearScreen(io);
         try renderer.drawNodes(io, ws, nodes.items, cursor);
         try renderer.moveCursor(io, ws, cursor);
-        const key = try reader.interface.takeByte();
-        if (try processKeyPress(key, &nodes, &activeNode, &currentMode, allocator, &cursor)) break;
+        if (reader.interface.bufferedLen() > 0 or try input.waitForInput(fd, 100)){
+            const key = try reader.interface.takeByte();
+            if (try processKeyPress(key, &nodes, &activeNode, &currentMode, allocator, &cursor)) break;
+        }
     }
 }
