@@ -1,11 +1,16 @@
 const std = @import("std");
 const graph = @import("graph.zig");
 const renderer = @import("renderer.zig");
+const mode = @import("mode.zig");
+const input = @import("input.zig");
 
 const Node = graph.Node;
 const Position = graph.Position;
+const Mode = mode.Mode;
 
-fn processKeyPress(key: u8, nodes: *std.ArrayList(*Node), allocator: std.mem.Allocator, cursor: *Position) !bool {
+fn processKeyPress(key: u8, nodes: *std.ArrayList(*Node), 
+                   activeNode: *?*Node, currentMode: *Mode, 
+                   allocator: std.mem.Allocator, cursor: *Position) !bool {
     switch (key) {
         'h' => cursor.*.x -= 1,
         'l' => cursor.*.x += 1,
@@ -18,7 +23,17 @@ fn processKeyPress(key: u8, nodes: *std.ArrayList(*Node), allocator: std.mem.All
                 }
             };
         },
-
+        '\r', '\n' => {
+            activeNode.* = graph.getNodeAtCursor(nodes, cursor.*) catch |err| {
+                if (err == error.NodeNotFound) {
+                    return false;
+                } else {
+                    return err;
+                }
+            };
+            if (currentMode.* != .graph) return false;
+            try mode.changeMode(currentMode, .normal);    
+        },    
         'q' => return true,
         else => {},
     }
@@ -48,15 +63,22 @@ pub fn main(init: std.process.Init) !void {
         }
         nodes.deinit(allocator);
     }
-
+    
+    var activeNode: ?*Node = null;
+    var currentMode: Mode = .graph; 
+            
     var cursor: graph.Position = .{ .x = 0, .y = 0 };
     try renderer.initScreen(io);
     defer renderer.deinitScreen(io) catch {};
 
     while (true) {
-        try renderer.drawNodes(io, nodes.items, cursor);
-        try renderer.moveCursor(io, cursor);
-        const key = try reader.interface.takeByte();
-        if (try processKeyPress(key, &nodes, allocator, &cursor)) break;
+        const ws = try renderer.getScreenSize(io);
+        try renderer.clearScreen(io);
+        try renderer.drawNodes(io, ws, nodes.items, cursor);
+        try renderer.moveCursor(io, ws, cursor);
+        if (reader.interface.bufferedLen() > 0 or try input.waitForInput(fd, 100)){
+            const key = try reader.interface.takeByte();
+            if (try processKeyPress(key, &nodes, &activeNode, &currentMode, allocator, &cursor)) break;
+        }
     }
 }

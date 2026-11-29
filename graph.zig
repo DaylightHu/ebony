@@ -5,16 +5,11 @@ pub const Position = struct {
     y: i16,
 };
 
-pub const Description = struct {
-    title: []const u8 = "",
-    content: []const u8 = "",
-};
-
 pub const Node = struct {
     name: []const u8 = "",
     neighbors: []const (*const Node) = &.{},
     pos: Position,
-    description: Description = .{},
+    description: std.ArrayList(u8) = .empty,
 };
 
 pub const BoundingBox = struct {
@@ -42,6 +37,16 @@ pub fn inBoundingBox(box: BoundingBox, cursor: Position) bool {
     const dx = cursor.x - box.center.x;
     const dy = cursor.y - box.center.y;
     return @abs(dx) <= @abs(@divTrunc(box.width, 2)) and @abs(dy) <= @abs(@divTrunc(box.height, 2));
+}
+
+pub fn getNodeAtCursor(nodes: *std.ArrayList(*Node), cursor: Position) !*Node {
+    for (nodes.items) |node| {
+        const boundingbox = getBoundingBox(node);
+        if (inBoundingBox(boundingbox, cursor)) {
+            return node;
+        }
+    }
+    return error.NodeNotFound;
 }
 
 fn boxesOverlap(boxa: BoundingBox, boxb: BoundingBox) bool{

@@ -4,13 +4,27 @@ const graph = @import("graph.zig");
 const Position = graph.Position;
 const Node = graph.Node;
 
-const COLS: i16 = 159;
-const ROWS: i16 = 39;
+pub fn getScreenSize(io: std.Io) !std.posix.winsize {
+    var ws: std.posix.winsize = std.mem.zeroes(std.posix.winsize);
+    const result = try io.operate(.{
+        .device_io_control = .{
+            .file = std.Io.File.stdout(),
+            .code = std.posix.T.IOCGWINSZ,
+            .arg = &ws,  
+        },
+    });
+    if (result.device_io_control < 0)
+        return error.GetScreenSizeFailed;
+    return ws;
+}
 
-fn transform(pos: Position) Position {
-    var tpos = pos;
-    tpos.x += (COLS / 2) + 1;
-    tpos.y = (ROWS / 2) - tpos.y + 1;
+fn transform(ws: std.posix.winsize, pos: Position) Position {
+    var tpos = pos;   
+    const cx: i16 = @intCast(ws.col / 2);
+    const cy: i16 = @intCast(ws.row / 2);
+    
+    tpos.x += cx + 1;
+    tpos.y = cy - tpos.y + 1;
     return tpos;
 }
 
@@ -25,6 +39,13 @@ pub fn deinitScreen(io: std.Io) !void {
     var buffer: [32]u8 = undefined;
     var writer = std.Io.File.stdout().writerStreaming(io, &buffer);
     try writer.interface.print("\x1b[?25h\x1b[?1049l", .{});
+    try writer.flush();
+}
+
+pub fn clearScreen(io: std.Io) !void {
+    var buffer: [32]u8 = undefined;
+    var writer = std.Io.File.stdout().writerStreaming(io, &buffer);
+    try writer.interface.print("\x1b[2J\x1b[H", .{});
     try writer.flush();
 }
 
@@ -54,12 +75,12 @@ const heavyBorder: Border = .{
     .vertical = "\u{2503}",
 };
 
-pub fn drawNodes(io: std.Io, nodes: []const *Node, cursor: Position) !void {
+pub fn drawNodes(io: std.Io, ws: std.posix.winsize, nodes: []const *Node, cursor: Position) !void {
     var buffer: [32]u8 = undefined;
     var writer = std.Io.File.stdout().writerStreaming(io, &buffer);
     for (nodes) |node| {
-        const box = graph.getBoundingBox(node);
-        const pos = transform(node.pos);
+        const box = graph.getBoundingBox(node);       
+        const pos = transform(ws, node.pos);
 
         const left = pos.x - @divTrunc(box.width, 2);
         const right = pos.x + @divTrunc(box.width, 2);
@@ -68,7 +89,6 @@ pub fn drawNodes(io: std.Io, nodes: []const *Node, cursor: Position) !void {
 
         const inner_width: usize = @intCast(box.width - 2);
         const inner_height: usize = @intCast(box.height - 2);
-        
                 
         const border: Border = if (graph.inBoundingBox(box, cursor))
             heavyBorder
@@ -106,11 +126,19 @@ pub fn drawNodes(io: std.Io, nodes: []const *Node, cursor: Position) !void {
     try writer.flush();
 }
 
-pub fn moveCursor(io: std.Io, cursor: Position) !void {
-    var buffer: [32]u8 = undefined;
+pub fn moveCursor(io: std.Io, ws: std.posix.winsize, cursor: Position) !void {
+    var buffer: [16]u8 = undefined;
     var writer = std.Io.File.stdout().writerStreaming(io, &buffer);
 
-    const pos: Position = transform(cursor);
+    const pos: Position = transform(ws, cursor);
     try writer.interface.print("\x1b[{d};{d}H", .{ pos.y, pos.x });
+    try writer.flush();
+}
+
+pub fn setCursorStyle(io: std.Io, style: u8) !void {
+    var buffer: [8]u8 = undefined;
+    var writer = std.Io.File.stdout().writerStreaming(io, &buffer);
+    
+    try writer.interface.print("\x1b[{d} q", .{style});
     try writer.flush();
 }
