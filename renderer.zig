@@ -4,7 +4,7 @@ const graph = @import("graph.zig");
 const Position = graph.Position;
 const Node = graph.Node;
 
-fn getScreenSize(io: std.Io) !std.posix.winsize {
+pub fn getScreenSize(io: std.Io) !std.posix.winsize {
     var ws: std.posix.winsize = std.mem.zeroes(std.posix.winsize);
     const result = try io.operate(.{
         .device_io_control = .{
@@ -18,10 +18,8 @@ fn getScreenSize(io: std.Io) !std.posix.winsize {
     return ws;
 }
 
-fn transform(io: std.Io, pos: Position) !Position {
-    var tpos = pos;
-    const ws = try getScreenSize(io);
-    
+fn transform(ws: std.posix.winsize, pos: Position) Position {
+    var tpos = pos;   
     const cx: i16 = @intCast(ws.col / 2);
     const cy: i16 = @intCast(ws.row / 2);
     
@@ -70,12 +68,12 @@ const heavyBorder: Border = .{
     .vertical = "\u{2503}",
 };
 
-pub fn drawNodes(io: std.Io, nodes: []const *Node, cursor: Position) !void {
+pub fn drawNodes(io: std.Io, ws: std.posix.winsize, nodes: []const *Node, cursor: Position) !void {
     var buffer: [32]u8 = undefined;
     var writer = std.Io.File.stdout().writerStreaming(io, &buffer);
     for (nodes) |node| {
-        const box = graph.getBoundingBox(node);
-        const pos = try transform(io, node.pos);
+        const box = graph.getBoundingBox(node);       
+        const pos = transform(ws, node.pos);
 
         const left = pos.x - @divTrunc(box.width, 2);
         const right = pos.x + @divTrunc(box.width, 2);
@@ -84,7 +82,6 @@ pub fn drawNodes(io: std.Io, nodes: []const *Node, cursor: Position) !void {
 
         const inner_width: usize = @intCast(box.width - 2);
         const inner_height: usize = @intCast(box.height - 2);
-        
                 
         const border: Border = if (graph.inBoundingBox(box, cursor))
             heavyBorder
@@ -122,11 +119,11 @@ pub fn drawNodes(io: std.Io, nodes: []const *Node, cursor: Position) !void {
     try writer.flush();
 }
 
-pub fn moveCursor(io: std.Io, cursor: Position) !void {
+pub fn moveCursor(io: std.Io, ws: std.posix.winsize, cursor: Position) !void {
     var buffer: [16]u8 = undefined;
     var writer = std.Io.File.stdout().writerStreaming(io, &buffer);
 
-    const pos: Position = try transform(io, cursor);
+    const pos: Position = transform(ws, cursor);
     try writer.interface.print("\x1b[{d};{d}H", .{ pos.y, pos.x });
     try writer.flush();
 }

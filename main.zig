@@ -71,8 +71,9 @@ pub fn main(init: std.process.Init) !void {
     defer renderer.deinitScreen(io) catch {};
 
     while (true) {
-        try renderer.drawNodes(io, nodes.items, cursor);
-        try renderer.moveCursor(io, cursor);
+        const ws = try renderer.getScreenSize(io);
+        try renderer.drawNodes(io, ws, nodes.items, cursor);
+        try renderer.moveCursor(io, ws, cursor);
         const key = try reader.interface.takeByte();
         if (try processKeyPress(key, &nodes, &activeNode, &currentMode, allocator, &cursor)) break;
     }
