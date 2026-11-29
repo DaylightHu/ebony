@@ -5,16 +5,11 @@ pub const Position = struct {
     y: i16,
 };
 
-pub const Description = struct {
-    title: []const u8 = "",
-    content: []const u8 = "",
-};
-
 pub const Node = struct {
     name: []const u8 = "",
     neighbors: []const (*const Node) = &.{},
     pos: Position,
-    description: Description = .{},
+    description: std.ArrayList(u8) = .empty,
 };
 
 pub const BoundingBox = struct {
