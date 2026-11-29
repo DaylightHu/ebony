@@ -4,13 +4,29 @@ const graph = @import("graph.zig");
 const Position = graph.Position;
 const Node = graph.Node;
 
-const COLS: i16 = 159;
-const ROWS: i16 = 39;
+fn getScreenSize(io: std.Io) !std.posix.winsize {
+    var ws: std.posix.winsize = std.mem.zeroes(std.posix.winsize);
+    const result = try io.operate(.{
+        .device_io_control = .{
+            .file = std.Io.File.stdout(),
+            .code = std.posix.T.IOCGWINSZ,
+            .arg = &ws,  
+        },
+    });
+    if (result.device_io_control < 0)
+        return error.GetScreenSizeFailed;
+    return ws;
+}
 
-fn transform(pos: Position) Position {
+fn transform(io: std.Io, pos: Position) !Position {
     var tpos = pos;
-    tpos.x += (COLS / 2) + 1;
-    tpos.y = (ROWS / 2) - tpos.y + 1;
+    const ws = try getScreenSize(io);
+    
+    const cx: i16 = @intCast(ws.col / 2);
+    const cy: i16 = @intCast(ws.row / 2);
+    
+    tpos.x += cx + 1;
+    tpos.y = cy - tpos.y + 1;
     return tpos;
 }
 
@@ -59,7 +75,7 @@ pub fn drawNodes(io: std.Io, nodes: []const *Node, cursor: Position) !void {
     var writer = std.Io.File.stdout().writerStreaming(io, &buffer);
     for (nodes) |node| {
         const box = graph.getBoundingBox(node);
-        const pos = transform(node.pos);
+        const pos = try transform(io, node.pos);
 
         const left = pos.x - @divTrunc(box.width, 2);
         const right = pos.x + @divTrunc(box.width, 2);
@@ -110,7 +126,7 @@ pub fn moveCursor(io: std.Io, cursor: Position) !void {
     var buffer: [16]u8 = undefined;
     var writer = std.Io.File.stdout().writerStreaming(io, &buffer);
 
-    const pos: Position = transform(cursor);
+    const pos: Position = try transform(io, cursor);
     try writer.interface.print("\x1b[{d};{d}H", .{ pos.y, pos.x });
     try writer.flush();
 }
