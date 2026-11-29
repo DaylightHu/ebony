@@ -39,6 +39,16 @@ pub fn inBoundingBox(box: BoundingBox, cursor: Position) bool {
     return @abs(dx) <= @abs(@divTrunc(box.width, 2)) and @abs(dy) <= @abs(@divTrunc(box.height, 2));
 }
 
+pub fn getNodeAtCursor(nodes: *std.ArrayList(*Node), cursor: Position) !*Node {
+    for (nodes.items) |node| {
+        const boundingbox = getBoundingBox(node);
+        if (inBoundingBox(boundingbox, cursor)) {
+            return node;
+        }
+    }
+    return error.NodeNotFound;
+}
+
 fn boxesOverlap(boxa: BoundingBox, boxb: BoundingBox) bool{
     const dx = boxa.center.x - boxb.center.x;
     const dy = boxa.center.y - boxb.center.y;

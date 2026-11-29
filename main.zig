@@ -7,13 +7,14 @@ const Node = graph.Node;
 const Position = graph.Position;
 const Mode = mode.Mode;
 
-fn processKeyPress(key: u8, nodes: *std.ArrayList(*Node), allocator: std.mem.Allocator, cursor: *Position) !bool {
+fn processKeyPress(key: u8, nodes: *std.ArrayList(*Node), 
+                   activeNode: *?*Node, currentMode: *Mode, 
+                   allocator: std.mem.Allocator, cursor: *Position) !bool {
     switch (key) {
         'h' => cursor.*.x -= 1,
         'l' => cursor.*.x += 1,
         'j' => cursor.*.y -= 1,
         'k' => cursor.*.y += 1,
-
         'x' => {
             graph.createNode(nodes, allocator, cursor.*) catch |err| {
                 if (err == error.NodeOverlap) {} else {
@@ -21,7 +22,17 @@ fn processKeyPress(key: u8, nodes: *std.ArrayList(*Node), allocator: std.mem.All
                 }
             };
         },
-
+        '\r', '\n' => {
+            activeNode.* = graph.getNodeAtCursor(nodes, cursor.*) catch |err| {
+                if (err == error.NodeNotFound) {
+                    return false;
+                } else {
+                    return err;
+                }
+            };
+            if (currentMode.* != .graph) return false;
+            try mode.changeMode(currentMode, .normal);    
+        },    
         'q' => return true,
         else => {},
     }
@@ -52,8 +63,9 @@ pub fn main(init: std.process.Init) !void {
         nodes.deinit(allocator);
     }
     
-    var currentmode: Mode = .graph; 
-    
+    var activeNode: ?*Node = null;
+    var currentMode: Mode = .graph; 
+            
     var cursor: graph.Position = .{ .x = 0, .y = 0 };
     try renderer.initScreen(io);
     defer renderer.deinitScreen(io) catch {};
@@ -62,6 +74,6 @@ pub fn main(init: std.process.Init) !void {
         try renderer.drawNodes(io, nodes.items, cursor);
         try renderer.moveCursor(io, cursor);
         const key = try reader.interface.takeByte();
-        if (try processKeyPress(key, &nodes, allocator, &cursor)) break;
+        if (try processKeyPress(key, &nodes, &activeNode, &currentMode, allocator, &cursor)) break;
     }
 }
