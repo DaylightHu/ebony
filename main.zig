@@ -72,6 +72,7 @@ pub fn main(init: std.process.Init) !void {
 
     while (true) {
         const ws = try renderer.getScreenSize(io);
+        try renderer.clearScreen(io);
         try renderer.drawNodes(io, ws, nodes.items, cursor);
         try renderer.moveCursor(io, ws, cursor);
         const key = try reader.interface.takeByte();

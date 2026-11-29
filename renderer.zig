@@ -42,6 +42,13 @@ pub fn deinitScreen(io: std.Io) !void {
     try writer.flush();
 }
 
+pub fn clearScreen(io: std.Io) !void {
+    var buffer: [32]u8 = undefined;
+    var writer = std.Io.File.stdout().writerStreaming(io, &buffer);
+    try writer.interface.print("\x1b[2J\x1b[H", .{});
+    try writer.flush();
+}
+
 const Border = struct {
     top_left: []const u8,
     top_right: []const u8,
