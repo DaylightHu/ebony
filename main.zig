@@ -52,9 +52,12 @@ pub fn main(init: std.process.Init) !void {
     defer std.posix.tcsetattr(fd, .NOW, original) catch {};
 
     const io = init.io;
-    var buffer: [64]u8 = undefined;
-    var reader = std.Io.File.stdin().reader(io, &buffer);
-
+    var buffer_reader: [64]u8 = undefined;
+    var reader = std.Io.File.stdin().reader(io, &buffer_reader);
+    
+    var buffer_writer: [4096]u8 = undefined;
+    var writer = std.Io.File.stdout().writerStreaming(io, &buffer_writer);
+    
     const allocator = init.gpa;
     var nodes: std.ArrayList(*Node) = .empty;
     defer {
@@ -84,9 +87,10 @@ pub fn main(init: std.process.Init) !void {
             true;
         
         if (dirty or resized) {
-            try renderer.clearScreen(io);
-            try renderer.drawNodes(io, ws, nodes.items, currentMode, cursor);
-            try renderer.moveCursor(io, ws, currentMode, cursor);
+            try renderer.clearScreen(&writer.interface);
+            try renderer.drawNodes(ws, &writer.interface, nodes.items, currentMode, cursor);
+            try renderer.moveCursor(ws, &writer.interface, currentMode, cursor);
+            try writer.flush();
             dirty = false;
             previousWs = ws;
         }
