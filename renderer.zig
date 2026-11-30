@@ -23,13 +23,13 @@ pub fn getScreenSize(io: std.Io) !std.posix.winsize {
 fn transform(viewport: Viewport, pos: Position) Position {
     var tpos = pos;   
     const width = viewport.right - viewport.left + 1;
-    const height = viewport.top - viewport.bottom + 1;
+    const height = viewport.bottom - viewport.top + 1;
     
     const cx: i16 = @intCast(viewport.left + @divTrunc(width, 2));
     const cy: i16 = @intCast(viewport.top + @divTrunc(height, 2)); 
        
-    tpos.x += cx + 1;
-    tpos.y = cy - tpos.y + 1;
+    tpos.x += cx;
+    tpos.y = cy - tpos.y;
     return tpos;
 }
 
@@ -62,7 +62,7 @@ pub const Viewport = struct {
 };
 
 fn getViewport(ws: std.posix.winsize, currentMode: Mode) Viewport{
-    if (currentMode == .normal) {
+    if (currentMode == .graph) {
         return .{
             .left = 1,
             .right = ws.col,

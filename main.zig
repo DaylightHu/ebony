@@ -72,14 +72,32 @@ pub fn main(init: std.process.Init) !void {
     try renderer.initScreen(io);
     defer renderer.deinitScreen(io) catch {};
 
+    var dirty = true;
+    
+    var previousWs: ?std.posix.winsize = null;
+    
     while (true) {
         const ws = try renderer.getScreenSize(io);
-        try renderer.clearScreen(io);
-        try renderer.drawNodes(io, ws, nodes.items, currentMode, cursor);
-        try renderer.moveCursor(io, ws, currentMode, cursor);
+        const resized = if (previousWs) |previous|
+            previous.row != ws.row or previous.col != ws.col
+        else
+            true;
+        
+        if (dirty or resized) {
+            try renderer.clearScreen(io);
+            try renderer.drawNodes(io, ws, nodes.items, currentMode, cursor);
+            try renderer.moveCursor(io, ws, currentMode, cursor);
+            dirty = false;
+            previousWs = ws;
+        }
         if (reader.interface.bufferedLen() > 0 or try input.waitForInput(fd, 100)){
             const key = try reader.interface.takeByte();
+            const previousCursor = cursor;
+            const previousMode = currentMode;
+            const previousNodeCount = nodes.items.len;
             if (try processKeyPress(key, &nodes, &activeNode, &currentMode, allocator, &cursor)) break;
+            dirty = nodes.items.len != previousNodeCount or
+                !std.meta.eql(cursor, previousCursor) or currentMode != previousMode;
         }
     }
 }
