@@ -106,58 +106,63 @@ const heavyBorder: Border = .{
 };
 
 pub fn drawNodes(io: std.Io, ws: std.posix.winsize, nodes: []const *Node, currentMode: Mode, cursor: Position) !void {
-    var buffer: [32]u8 = undefined;
+    var buffer: [4096]u8 = undefined;
     var writer = std.Io.File.stdout().writerStreaming(io, &buffer);
-    const viewport = getViewport(ws, currentMode);
+    
     
     for (nodes) |node| {
-        const box = graph.getBoundingBox(node);       
-        const pos = transform(viewport, node.pos);
-
-        const left = pos.x - @divTrunc(box.width, 2);
-        const right = pos.x + @divTrunc(box.width, 2);
-        const top = pos.y - @divTrunc(box.height, 2);
-        const bottom = pos.y + @divTrunc(box.height, 2);
-
-        const inner_width: usize = @intCast(box.width - 2);
-        const inner_height: usize = @intCast(box.height - 2);
-        
-        if (left < viewport.left or top < viewport.top or right > viewport.right or bottom > viewport.bottom) continue;
-                        
-        const border: Border = if (graph.inBoundingBox(box, cursor))
-            heavyBorder
-        else
-            lightBorder;        
-        // 绘制顶框
-        // Draw top border
-        try writer.interface.print("\x1b[{d};{d}H{s}", .{ top, left, border.top_left });
-        for (0..inner_width) |_| {
-            try writer.interface.print("{s}", .{border.horizontal});
-        }
-        try writer.interface.print("{s}", .{border.top_right});
-        
-        // 绘制侧边框
-        // Draw side border
-        for (0..inner_height) |i| {
-            const offset: i16 = @intCast(i);
-            const row = top + 1 + offset;
-            if (i == inner_height / 2) {
-                try writer.interface.print("\x1b[{d};{d}H{s} {s}", .{ row, left, border.vertical, node.*.name });
-            } else {
-                try writer.interface.print("\x1b[{d};{d}H{s}", .{ row, left, border.vertical });
-            }
-            try writer.interface.print("\x1b[{d};{d}H{s}", .{ row, right, border.vertical });
-        }
-        
-        // 绘制底框
-        // Draw bottom border
-        try writer.interface.print("\x1b[{d};{d}H{s}", .{ bottom, left, border.bottom_left });
-        for (0..inner_width) |_| {
-            try writer.interface.print("{s}", .{border.horizontal});
-        }
-        try writer.interface.print("{s}", .{border.bottom_right});
+        try drawNode(ws, &writer.interface, node, currentMode, cursor);     
     }
     try writer.flush();
+}
+
+pub fn drawNode(ws: std.posix.winsize, writer: *std.Io.Writer, node: *const Node, currentMode: Mode, cursor: Position) !void {
+    const viewport = getViewport(ws, currentMode);
+    const box = graph.getBoundingBox(node);       
+    const pos = transform(viewport, node.pos);
+
+    const left = pos.x - @divTrunc(box.width, 2);
+    const right = pos.x + @divTrunc(box.width, 2);
+    const top = pos.y - @divTrunc(box.height, 2);
+    const bottom = pos.y + @divTrunc(box.height, 2);
+
+    if (left < viewport.left or top < viewport.top or right > viewport.right or bottom > viewport.bottom) return;
+
+    const inner_width: usize = @intCast(box.width - 2);
+    const inner_height: usize = @intCast(box.height - 2);
+                               
+    const border: Border = if (graph.inBoundingBox(box, cursor))
+        heavyBorder
+    else
+        lightBorder;        
+    // 绘制顶框
+    // Draw top border
+    try writer.print("\x1b[{d};{d}H{s}", .{ top, left, border.top_left });
+    for (0..inner_width) |_| {
+        try writer.print("{s}", .{border.horizontal});
+    }
+    try writer.print("{s}", .{border.top_right});
+        
+    // 绘制侧边框
+    // Draw side border
+    for (0..inner_height) |i| {
+        const offset: i16 = @intCast(i);
+        const row = top + 1 + offset;
+        if (i == inner_height / 2) {
+            try writer.print("\x1b[{d};{d}H{s} {s}", .{ row, left, border.vertical, node.*.name });
+        } else {
+            try writer.print("\x1b[{d};{d}H{s}", .{ row, left, border.vertical });
+        }
+        try writer.print("\x1b[{d};{d}H{s}", .{ row, right, border.vertical });
+    }
+        
+    // 绘制底框
+    // Draw bottom border
+    try writer.print("\x1b[{d};{d}H{s}", .{ bottom, left, border.bottom_left });
+    for (0..inner_width) |_| {
+        try writer.print("{s}", .{border.horizontal});
+    }
+    try writer.print("{s}", .{border.bottom_right});
 }
 
 pub fn moveCursor(io: std.Io, ws: std.posix.winsize, currentMode: Mode, cursor: Position) !void {
