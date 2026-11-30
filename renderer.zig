@@ -89,7 +89,10 @@ pub fn drawNodes(io: std.Io, ws: std.posix.winsize, nodes: []const *Node, cursor
 
         const inner_width: usize = @intCast(box.width - 2);
         const inner_height: usize = @intCast(box.height - 2);
-                
+        
+        
+        if (left < 1 or top < 1 or right > ws.col or bottom > ws.row) continue;
+                        
         const border: Border = if (graph.inBoundingBox(box, cursor))
             heavyBorder
         else
