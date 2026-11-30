@@ -47,11 +47,8 @@ pub fn deinitScreen(io: std.Io) !void {
     try writer.flush();
 }
 
-pub fn clearScreen(io: std.Io) !void {
-    var buffer: [32]u8 = undefined;
-    var writer = std.Io.File.stdout().writerStreaming(io, &buffer);
-    try writer.interface.print("\x1b[2J\x1b[H", .{});
-    try writer.flush();
+pub fn clearScreen(writer: *std.Io.Writer) !void {
+    try writer.print("\x1b[2J\x1b[H", .{});
 }
 
 pub const Viewport = struct {
@@ -105,15 +102,10 @@ const heavyBorder: Border = .{
     .vertical = "\u{2503}",
 };
 
-pub fn drawNodes(io: std.Io, ws: std.posix.winsize, nodes: []const *Node, currentMode: Mode, cursor: Position) !void {
-    var buffer: [4096]u8 = undefined;
-    var writer = std.Io.File.stdout().writerStreaming(io, &buffer);
-    
-    
+pub fn drawNodes(ws: std.posix.winsize, writer: *std.Io.Writer, nodes: []const *Node, currentMode: Mode, cursor: Position) !void {
     for (nodes) |node| {
-        try drawNode(ws, &writer.interface, node, currentMode, cursor);     
+        try drawNode(ws, writer, node, currentMode, cursor);     
     }
-    try writer.flush();
 }
 
 pub fn drawNode(ws: std.posix.winsize, writer: *std.Io.Writer, node: *const Node, currentMode: Mode, cursor: Position) !void {
@@ -165,14 +157,11 @@ pub fn drawNode(ws: std.posix.winsize, writer: *std.Io.Writer, node: *const Node
     try writer.print("{s}", .{border.bottom_right});
 }
 
-pub fn moveCursor(io: std.Io, ws: std.posix.winsize, currentMode: Mode, cursor: Position) !void {
-    var buffer: [16]u8 = undefined;
-    var writer = std.Io.File.stdout().writerStreaming(io, &buffer);
+pub fn moveCursor(ws: std.posix.winsize, writer: *std.Io.Writer, currentMode: Mode, cursor: Position) !void {
     const viewport = getViewport(ws, currentMode);
     const pos: Position = transform(viewport, cursor);
     
-    try writer.interface.print("\x1b[{d};{d}H", .{ pos.y, pos.x });
-    try writer.flush();
+    try writer.print("\x1b[{d};{d}H", .{ pos.y, pos.x });
 }
 
 pub fn setCursorStyle(io: std.Io, style: u8) !void {
