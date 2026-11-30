@@ -20,11 +20,14 @@ pub fn getScreenSize(io: std.Io) !std.posix.winsize {
     return ws;
 }
 
-fn transform(ws: std.posix.winsize, pos: Position) Position {
+fn transform(viewport: Viewport, pos: Position) Position {
     var tpos = pos;   
-    const cx: i16 = @intCast(ws.col / 2);
-    const cy: i16 = @intCast(ws.row / 2);
+    const width = viewport.right - viewport.left + 1;
+    const height = viewport.top - viewport.bottom + 1;
     
+    const cx: i16 = @intCast(viewport.left + @divTrunc(width, 2));
+    const cy: i16 = @intCast(viewport.top + @divTrunc(height, 2)); 
+       
     tpos.x += cx + 1;
     tpos.y = cy - tpos.y + 1;
     return tpos;
@@ -69,7 +72,7 @@ fn getViewport(ws: std.posix.winsize, currentMode: Mode) Viewport{
     } else {
         return .{
             .left = 1,
-            .right = ws.col,
+            .right = ws.col / 2,
             .top = 1,
             .bottom = ws.row,
         };
@@ -105,9 +108,11 @@ const heavyBorder: Border = .{
 pub fn drawNodes(io: std.Io, ws: std.posix.winsize, nodes: []const *Node, currentMode: Mode, cursor: Position) !void {
     var buffer: [32]u8 = undefined;
     var writer = std.Io.File.stdout().writerStreaming(io, &buffer);
+    const viewport = getViewport(ws, currentMode);
+    
     for (nodes) |node| {
         const box = graph.getBoundingBox(node);       
-        const pos = transform(ws, node.pos);
+        const pos = transform(viewport, node.pos);
 
         const left = pos.x - @divTrunc(box.width, 2);
         const right = pos.x + @divTrunc(box.width, 2);
@@ -117,7 +122,6 @@ pub fn drawNodes(io: std.Io, ws: std.posix.winsize, nodes: []const *Node, curren
         const inner_width: usize = @intCast(box.width - 2);
         const inner_height: usize = @intCast(box.height - 2);
         
-        const viewport: Viewport = getViewport(ws, currentMode);
         if (left < viewport.left or top < viewport.top or right > viewport.right or bottom > viewport.bottom) continue;
                         
         const border: Border = if (graph.inBoundingBox(box, cursor))
@@ -156,11 +160,12 @@ pub fn drawNodes(io: std.Io, ws: std.posix.winsize, nodes: []const *Node, curren
     try writer.flush();
 }
 
-pub fn moveCursor(io: std.Io, ws: std.posix.winsize, cursor: Position) !void {
+pub fn moveCursor(io: std.Io, ws: std.posix.winsize, currentMode: Mode, cursor: Position) !void {
     var buffer: [16]u8 = undefined;
     var writer = std.Io.File.stdout().writerStreaming(io, &buffer);
-
-    const pos: Position = transform(ws, cursor);
+    const viewport = getViewport(ws, currentMode);
+    const pos: Position = transform(viewport, cursor);
+    
     try writer.interface.print("\x1b[{d};{d}H", .{ pos.y, pos.x });
     try writer.flush();
 }
