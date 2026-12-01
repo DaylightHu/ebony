@@ -1,0 +1,41 @@
+const std = @import("std");
+const renderer = @import("renderer.zig");
+const graph = @import("graph.zig");
+
+const Node = graph.Node;
+const Position = graph.Position;
+
+pub fn main() !void {
+    std.debug.print("Ebony benchmark\n", .{});
+
+    var buffer: [1024]u8 = undefined;
+    var writer: std.Io.Writer = undefined;
+    var ws = std.mem.zeroes(std.posix.winsize);
+    ws.col = 80;
+    ws.row = 24;
+    
+    const cursor: Position = .{
+        .x = 0,
+        .y = 0,
+    };
+    
+    var node: Node = .{
+        .name = "New Node",
+        .pos = .{
+            .x = 0,
+            .y = 0,
+        }
+    };
+    const nodes = [_]*Node{&node};
+    
+    var bytesWriten: usize = 0;
+    for (0..1000) |_| {    
+        writer = std.Io.Writer.fixed(&buffer);
+        try renderer.clearScreen(&writer);
+        try renderer.drawNodes(ws, &writer, &nodes, .graph, cursor);
+        try renderer.moveCursor(ws, &writer, .graph, cursor);
+        bytesWriten += writer.buffered().len;
+    }
+    
+    std.debug.print("Bytes writen: {d}\n", .{bytesWriten});
+}
