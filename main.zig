@@ -55,7 +55,7 @@ pub fn main(init: std.process.Init) !void {
     var buffer_reader: [64]u8 = undefined;
     var reader = std.Io.File.stdin().reader(io, &buffer_reader);
     
-    var buffer_writer: [4096]u8 = undefined;
+    var buffer_writer: [1024]u8 = undefined;
     var writer = std.Io.File.stdout().writerStreaming(io, &buffer_writer);
     
     const allocator = init.gpa;
