@@ -31,19 +31,22 @@ pub fn main(init: std.process.Init) !void {
     
     var bytesWriten: usize = 0;
     
-    const NUM: i64 = 1000;
+    const iters = 100_000;
     const start = std.Io.Clock.awake.now(io);
-    for (0..NUM) |_| {    
+    for (0..iters) |_| {    
         writer = std.Io.Writer.fixed(&buffer);
         try renderer.clearScreen(&writer);
         try renderer.drawNodes(ws, &writer, &nodes, .graph, cursor);
         try renderer.moveCursor(ws, &writer, .graph, cursor);
+        
+        std.mem.doNotOptimizeAway(&buffer);
+        
         bytesWriten += writer.buffered().len;
     }
     const end = std.Io.Clock.awake.now(io);
     
     const elapsed = start.durationTo(end).toNanoseconds();
-    const average = @divTrunc(elapsed, NUM);    
+    const average = @divTrunc(elapsed, iters);    
     std.debug.print("Bytes writen: {d}\n", .{bytesWriten});
     std.debug.print("Elapsed: {d} ns\n", .{elapsed});
     std.debug.print("Average: {d} ns\n", .{average});
