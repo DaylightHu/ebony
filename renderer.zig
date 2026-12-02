@@ -157,6 +157,14 @@ pub fn drawNode(ws: std.posix.winsize, writer: *std.Io.Writer, node: *const Node
     try writer.print("{s}", .{border.bottom_right});
 }
 
+pub fn drawDivider(ws: std.posix.winsize, writer: *std.Io.Writer) !void {
+    const col = ws.col / 2 + 1;
+    for (0..ws.row) |i| {
+        const row = i + 1;
+        try writer.print("\x1b[{d};{d}H{s}", .{row, col, heavyBorder.vertical});
+    }
+}
+
 pub fn moveCursor(ws: std.posix.winsize, writer: *std.Io.Writer, currentMode: Mode, cursor: Position) !void {
     const viewport = getViewport(ws, currentMode);
     const pos: Position = transform(viewport, cursor);
