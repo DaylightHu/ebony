@@ -89,7 +89,13 @@ pub fn main(init: std.process.Init) !void {
         if (dirty or resized) {
             try renderer.clearScreen(&writer.interface);
             try renderer.drawNodes(ws, &writer.interface, nodes.items, currentMode, cursor);
+            
+            if (currentMode == .normal or currentMode == .insert) {
+                try renderer.drawDivider(ws, &writer.interface);
+            }
+            
             try renderer.moveCursor(ws, &writer.interface, currentMode, cursor);
+            
             try writer.flush();
             dirty = false;
             previousWs = ws;
