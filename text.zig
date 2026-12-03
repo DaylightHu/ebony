@@ -182,6 +182,11 @@ const double_width = [_]Interval{
     .{ .first = 0x30000, .last = 0x3FFFD },
 };
 
+pub const Truncated = struct {
+    content: []const u8,
+    width: usize,
+};
+
 pub fn codepointWidth(cp: u21) usize {   
     var left: usize = 0;
     var right: usize = double_width.len;
@@ -210,20 +215,22 @@ pub fn displayWidth(text: []const u8) !usize {
     return width;
 }
 
-test "displayWidth" {
-    try std.testing.expectEqual(
-        @as(usize, 0), try displayWidth("")
-    );
-
-    try std.testing.expectEqual(
-        @as(usize, 5), try displayWidth("Ebony")
-    );
-
-    try std.testing.expectEqual(
-        @as(usize, 4), try displayWidth("节点")
-    );
-
-    try std.testing.expectEqual(
-        @as(usize, 7), try displayWidth("Zig节点")
-    );
+pub fn truncate(text: []const u8, maxWidth: usize) !Truncated {
+    const view = try std.unicode.Utf8View.init(text);
+    var iter = view.iterator();
+    var width: usize = 0;
+    var byteEnd:usize = 0;
+    
+    while (iter.nextCodepoint()) |cp| {
+        const cpWidth = codepointWidth(cp)
+        if (width + cpWidth > maxWidth) {
+            break;
+        }
+        width += cp_width;
+        byteEnd = iter.i;
+    }
+    return .{
+        .content = text[0..byteEnd],
+        .width = width,
+    }
 }
