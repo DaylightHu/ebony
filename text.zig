@@ -182,11 +182,16 @@ const double_width = [_]Interval{
     .{ .first = 0x30000, .last = 0x3FFFD },
 };
 
-pub fn codepointWidth(cp: u21) !usize {   
-    var left: unsize = 0;
-    var right: unsize = double_width.len;
+pub const Truncated = struct {
+    content: []const u8,
+    width: usize,
+};
+
+pub fn codepointWidth(cp: u21) usize {   
+    var left: usize = 0;
+    var right: usize = double_width.len;
     while (left < right) {        
-        const mid: unsize = left + (right - left) / 2;
+        const mid: usize = left + (right - left) / 2;
         const interval = double_width[mid];
         if (cp < interval.first) {
             right = mid;
@@ -199,8 +204,8 @@ pub fn codepointWidth(cp: u21) !usize {
     return 1;
 }
 
-pub fn displayWidth(text: []const u8) {
-    const view = std.unicode.Utf8View(text);
+pub fn displayWidth(text: []const u8) !usize {
+    const view = try std.unicode.Utf8View.init(text);
     var iter = view.iterator();
     var width: usize = 0;
     
@@ -208,4 +213,24 @@ pub fn displayWidth(text: []const u8) {
         width += codepointWidth(cp);
     }
     return width;
+}
+
+pub fn truncate(text: []const u8, maxWidth: usize) !Truncated {
+    const view = try std.unicode.Utf8View.init(text);
+    var iter = view.iterator();
+    var width: usize = 0;
+    var byteEnd:usize = 0;
+    
+    while (iter.nextCodepoint()) |cp| {
+        const cpWidth = codepointWidth(cp)
+        if (width + cpWidth > maxWidth) {
+            break;
+        }
+        width += cp_width;
+        byteEnd = iter.i;
+    }
+    return .{
+        .content = text[0..byteEnd],
+        .width = width,
+    }
 }
