@@ -1,4 +1,5 @@
 const std = @import("std");
+const text = @import("text.zig");
 
 pub const Position = struct {
     x: i16,
@@ -6,7 +7,6 @@ pub const Position = struct {
 };
 
 pub const Node = struct {
-    name: []const u8 = "",
     neighbors: []const (*const Node) = &.{},
     pos: Position,
     description: std.ArrayList(u8) = .empty,
@@ -18,17 +18,20 @@ pub const BoundingBox = struct {
     height: i16,
 };
 
+pub fn getTitle(node: *const Node) []const u8 {
+    var iter = std.mem.splitScalar(u8, node.*.description.items, '\n');
+    return iter.next() orelse "";
+}
+
 pub fn getBoundingBox(node: *const Node) BoundingBox {
-    var width: i16 = @intCast(node.*.name.len + 4);
-    // 宽度必须是奇数
-    // width should be a odd number.
-    if (@mod(width, 2) == 0) {
-        width += 1;
-    }
+    const width = try text.displayWidth(getTitle(node));
+    const boxWidth = (width + 4) | 1;
+    if (boxWidth > std.math.maxInt(i16))
+        return error.NodeTooWide;
     
     return .{
         .center = node.*.pos,
-        .width = width,
+        .width = boxWidth,
         .height = 3,
     };
 }
@@ -56,29 +59,28 @@ fn boxesOverlap(boxa: BoundingBox, boxb: BoundingBox) bool{
         @abs(dy) <= @abs(@divTrunc(boxa.height, 2)) + @abs(@divTrunc(boxb.height, 2));
 }
 
-pub fn createNode(nodes: *std.ArrayList(*Node), allocator: std.mem.Allocator, cursor: Position) !void {   
-    // 临时创建一个节点用于检测边框是否重合
-    // Create a temporary node to check for border overlap.
-    const tempNode: Node = .{
-        .name = "New Node",
+pub fn createNode(nodes: *std.ArrayList(*Node), allocator: std.mem.Allocator, cursor: Position) !void {
+    const node = try allocator.create(Node);
+    errdefer allocator.destroy(node);
+
+    node.* = .{
         .pos = cursor,
     };
-    
-    const tempBoundingBox = getBoundingBox(&tempNode);
-    for (nodes.items) |node| {
-        const boundingBox = getBoundingBox(node);
-        if (boxesOverlap(tempBoundingBox, boundingBox)){
+
+    errdefer node.description.deinit(allocator);
+
+    try node.description.appendSlice(
+        allocator,
+        "New Node\nHello, World! This is ur new node\n你好世界,这是你的新节点",
+    );
+
+    const box = try getBoundingBox(node);
+
+    for (nodes.items) |other| {
+        if (boxesOverlap(box, try getBoundingBox(other))) {
             return error.NodeOverlap;
         }
     }
 
-    const node = try allocator.create(Node);
-    errdefer allocator.destroy(node);
-    
-    node.* = tempNode;
-    
-    errdefer node.*.description.deinit(allocator);
-    
-    try node.description.appendSlice(allocator, "Hello, World! This is ur new node\n你好世界,这是你的新节点");
     try nodes.append(allocator, node);
 }

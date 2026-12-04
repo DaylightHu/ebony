@@ -21,12 +21,14 @@ pub fn main(init: std.process.Init) !void {
     };
     
     var node: Node = .{
-        .name = "New Node",
         .pos = .{
             .x = 0,
             .y = 0,
         }
     };
+    defer node.description.deinit(init.gpa);
+    try node.description.appendSlice(init.gpa, "Hello, Ebony!\nThis is a new node");
+    
     const nodes = [_]*Node{&node};
     
     var bytesWriten: usize = 0;
