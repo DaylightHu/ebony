@@ -5,6 +5,6 @@ pub const Mode = enum {
     insert,
 };
 
-pub fn changeMode(currentMode: *Mode, targetMode: Mode) !void {
+pub fn changeMode(currentMode: *Mode, targetMode: Mode) void {
     currentMode.* = targetMode;
 }
