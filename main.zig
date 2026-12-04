@@ -33,7 +33,20 @@ fn processKeyPress(key: u8, nodes: *std.ArrayList(*Node),
             };
             if (currentMode.* != .graph) return false;
             try mode.changeMode(currentMode, .normal);    
-        },    
+        },
+        'i' => {
+            if (currentMode.* != .normal) return false;
+            try mode.changeMode(currentMode, .insert);
+        },
+        '\x1b' => {
+            if (currentMode.* == .normal) {
+                try mode.changeMode(currentMode, .graph);
+            } else if (currentMode.* == .insert) {
+                try mode.changeMode(currentMode, .normal);
+            } else {
+                return false;
+            }
+        },   
         'q' => return true,
         else => {},
     }
