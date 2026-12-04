@@ -196,13 +196,21 @@ fn drawContent(ws: std.posix.winsize, writer: *std.Io.Writer, description: []con
     if (@as(usize, ws.col) < col + 3) return;
     const maxWidth: usize = @as(usize, ws.col) - col + 1;
     var startRow = row;
-    var line: []const u8 = description;
-    while(line.len > 0) {
-        const chunk = try text.truncate(line, maxWidth);
-        if (chunk.content.len == 0) break;
-        try writer.print("\x1b[{d};{d}H{s}", .{startRow, col, chunk.content});
-        line = line[chunk.content.len..];
-        startRow += 1;
+    
+    var iter = std.mem.splitScalar(u8, description, '\n');
+    while (true) {
+        var line = iter.next() orelse break;
+        if (line.len == 0) {
+            startRow += 1;
+            continue;
+        }
+        while(line.len > 0) {
+            const chunk = try text.truncate(line, maxWidth);
+            if (chunk.content.len == 0) break;
+            try writer.print("\x1b[{d};{d}H{s}", .{startRow, col, chunk.content});
+            line = line[chunk.content.len..];
+            startRow += 1;
+        }
     }
 }
 
