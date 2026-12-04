@@ -190,7 +190,7 @@ fn drawContent(ws: std.posix.winsize, writer: *std.Io.Writer, description: []con
     }
 }
 
-pub fn drawEditPane(ws: std.posix.winsize, writer: *std.Io.Writer) !void {
+pub fn drawEditPane(ws: std.posix.winsize, writer: *std.Io.Writer, description: []const u8) !void {
     try drawDivider(ws, writer); 
     try drawContent(ws, writer, description);
 }
@@ -203,8 +203,6 @@ pub fn moveCursor(ws: std.posix.winsize, writer: *std.Io.Writer, currentMode: Mo
             try writer.print("\x1b[{d};{d}H", .{ pos.y, pos.x });
         },
         .normal, .insert => {
-            const col: usize = ws.col / 2 + 2;
-                        
         },
     }
 }

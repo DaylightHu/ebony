@@ -23,7 +23,7 @@ pub fn getTitle(node: *const Node) []const u8 {
     return iter.next() orelse "";
 }
 
-pub fn getBoundingBox(node: *const Node) BoundingBox {
+pub fn getBoundingBox(node: *const Node) !BoundingBox {
     const width = try text.displayWidth(getTitle(node));
     const boxWidth = (width + 4) | 1;
     if (boxWidth > std.math.maxInt(i16))
@@ -31,7 +31,7 @@ pub fn getBoundingBox(node: *const Node) BoundingBox {
     
     return .{
         .center = node.*.pos,
-        .width = boxWidth,
+        .width = @intCast(boxWidth),
         .height = 3,
     };
 }
@@ -44,7 +44,7 @@ pub fn inBoundingBox(box: BoundingBox, cursor: Position) bool {
 
 pub fn getNodeAtCursor(nodes: *std.ArrayList(*Node), cursor: Position) !*Node {
     for (nodes.items) |node| {
-        const boundingbox = getBoundingBox(node);
+        const boundingbox = try getBoundingBox(node);
         if (inBoundingBox(boundingbox, cursor)) {
             return node;
         }
