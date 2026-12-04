@@ -71,8 +71,7 @@ pub fn createNode(nodes: *std.ArrayList(*Node), allocator: std.mem.Allocator, cu
             return error.NodeOverlap;
         }
     }
-    
-    
+
     const node = try allocator.create(Node);
     errdefer allocator.destroy(node);
     
@@ -80,6 +79,6 @@ pub fn createNode(nodes: *std.ArrayList(*Node), allocator: std.mem.Allocator, cu
     
     errdefer node.*.description.deinit(allocator);
     
-    try node.description.appendSlice(allocator, "Hello, Ebony");
+    try node.description.appendSlice(allocator, "Hello, World! This is ur new node\n你好世界,这是你的新节点");
     try nodes.append(allocator, node);
 }
