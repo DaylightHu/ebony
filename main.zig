@@ -24,6 +24,7 @@ fn processKeyPress(key: u8, nodes: *std.ArrayList(*Node),
             };
         },
         '\r', '\n' => {
+            if (currentMode.* != .graph) return false;
             activeNode.* = graph.getNodeAtCursor(nodes, cursor.*) catch |err| {
                 if (err == error.NodeNotFound) {
                     return false;
@@ -31,7 +32,6 @@ fn processKeyPress(key: u8, nodes: *std.ArrayList(*Node),
                     return err;
                 }
             };
-            if (currentMode.* != .graph) return false;
             try mode.changeMode(currentMode, .normal);    
         },
         'i' => {
