@@ -111,7 +111,7 @@ pub fn drawNodes(ws: std.posix.winsize, writer: *std.Io.Writer, nodes: []const *
 
 pub fn drawNode(ws: std.posix.winsize, writer: *std.Io.Writer, node: *const Node, currentMode: Mode, cursor: Position) !void {
     const viewport = getViewport(ws, currentMode);
-    const box = graph.getBoundingBox(node);       
+    const box = try graph.getBoundingBox(node);       
     const pos = transform(viewport, node.pos);
 
     const left = pos.x - @divTrunc(box.width, 2);
@@ -142,7 +142,8 @@ pub fn drawNode(ws: std.posix.winsize, writer: *std.Io.Writer, node: *const Node
         const offset: i16 = @intCast(i);
         const row = top + 1 + offset;
         if (i == inner_height / 2) {
-            try writer.print("\x1b[{d};{d}H{s} {s}", .{ row, left, border.vertical, node.*.name });
+            try writer.print("\x1b[{d};{d}H{s} {s}", .{ row, left, border.vertical, 
+            graph.getTitle(node)});
         } else {
             try writer.print("\x1b[{d};{d}H{s}", .{ row, left, border.vertical });
         }
@@ -166,36 +167,11 @@ fn drawDivider(ws: std.posix.winsize, writer: *std.Io.Writer) !void {
     }
 }
 
-fn drawTitle(ws: std.posix.winsize, writer: *std.Io.Writer, title: []const u8) !usize {
-    const col: usize = ws.col / 2 + 2;
-    // const available = ws.col - col + 1;
-    // if (available <= 2) return;
-    // 预留位置给`# `
-    // maxWidth = available - 2;  
-    if (@as(usize, ws.col) < col + 3) return 1;
-    const maxWidth: usize = @as(usize, ws.col) - col - 1;
-                    
-    var row: usize = 1;
-    var line: []const u8 = title;   
-    while(line.len > 0) {
-        const chunk = try text.truncate(line, maxWidth);
-        if (chunk.content.len == 0) break;
-        if (row == 1) {
-            try writer.print("\x1b[{d};{d}H# {s}", .{row, col, chunk.content});
-        } else {
-            try writer.print("\x1b[{d};{d}H  {s}", .{row, col, chunk.content});
-        }
-        line = line[chunk.content.len..];
-        row += 1;
-    }
-    return row;   
-}
-
-fn drawContent(ws: std.posix.winsize, writer: *std.Io.Writer, description: []const u8, row: usize) !void {
+fn drawContent(ws: std.posix.winsize, writer: *std.Io.Writer, description: []const u8) !void {
     const col: usize = ws.col / 2 + 2;
     if (@as(usize, ws.col) < col + 3) return;
     const maxWidth: usize = @as(usize, ws.col) - col + 1;
-    var startRow = row;
+    var startRow: usize = 1;
     
     var iter = std.mem.splitScalar(u8, description, '\n');
     while (true) {
@@ -214,17 +190,21 @@ fn drawContent(ws: std.posix.winsize, writer: *std.Io.Writer, description: []con
     }
 }
 
-pub fn drawEditPane(ws: std.posix.winsize, writer: *std.Io.Writer, title: []const u8, description: []const u8) !void {
+pub fn drawEditPane(ws: std.posix.winsize, writer: *std.Io.Writer, description: []const u8) !void {
     try drawDivider(ws, writer); 
-    const row = try drawTitle(ws, writer, title);  
-    try drawContent(ws, writer, description, row);
+    try drawContent(ws, writer, description);
 }
 
 pub fn moveCursor(ws: std.posix.winsize, writer: *std.Io.Writer, currentMode: Mode, cursor: Position) !void {
-    const viewport = getViewport(ws, currentMode);
-    const pos: Position = transform(viewport, cursor);
-    
-    try writer.print("\x1b[{d};{d}H", .{ pos.y, pos.x });
+    switch (currentMode) {
+        .graph => {
+            const viewport = getViewport(ws, currentMode);
+            const pos: Position = transform(viewport, cursor);
+            try writer.print("\x1b[{d};{d}H", .{ pos.y, pos.x });
+        },
+        .normal, .insert => {
+        },
+    }
 }
 
 pub fn setCursorStyle(io: std.Io, style: u8) !void {

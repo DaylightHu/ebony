@@ -32,17 +32,17 @@ fn processKeyPress(key: u8, nodes: *std.ArrayList(*Node),
                     return err;
                 }
             };
-            try mode.changeMode(currentMode, .normal);    
+            mode.changeMode(currentMode, .normal);    
         },
         'i' => {
             if (currentMode.* != .normal) return false;
-            try mode.changeMode(currentMode, .insert);
+            mode.changeMode(currentMode, .insert);
         },
         '\x1b' => {
             if (currentMode.* == .normal) {
-                try mode.changeMode(currentMode, .graph);
+                mode.changeMode(currentMode, .graph);
             } else if (currentMode.* == .insert) {
-                try mode.changeMode(currentMode, .normal);
+                mode.changeMode(currentMode, .normal);
             } else {
                 return false;
             }
@@ -104,9 +104,8 @@ pub fn main(init: std.process.Init) !void {
             try renderer.drawNodes(ws, &writer.interface, nodes.items, currentMode, cursor);
             
             if (currentMode == .normal or currentMode == .insert) {
-                const title = if (activeNode) |node| node.name else "";
                 const description = if (activeNode) |node| node.description.items else "";
-                try renderer.drawEditPane(ws, &writer.interface, title, description);
+                try renderer.drawEditPane(ws, &writer.interface, description);
             }
             
             try renderer.moveCursor(ws, &writer.interface, currentMode, cursor);
