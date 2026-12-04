@@ -166,13 +166,13 @@ fn drawDivider(ws: std.posix.winsize, writer: *std.Io.Writer) !void {
     }
 }
 
-fn drawTitle(ws: std.posix.winsize, writer: *std.Io.Writer, title: []const u8) !void {
+fn drawTitle(ws: std.posix.winsize, writer: *std.Io.Writer, title: []const u8) !usize {
     const col: usize = ws.col / 2 + 2;
     // const available = ws.col - col + 1;
     // if (available <= 2) return;
     // 预留位置给`# `
     // maxWidth = available - 2;  
-    if (@as(usize, ws.col) < col + 3) return;
+    if (@as(usize, ws.col) < col + 3) return 1;
     const maxWidth: usize = @as(usize, ws.col) - col - 1;
                     
     var row: usize = 1;
@@ -187,12 +187,29 @@ fn drawTitle(ws: std.posix.winsize, writer: *std.Io.Writer, title: []const u8) !
         }
         line = line[chunk.content.len..];
         row += 1;
-    }   
+    }
+    return row;   
 }
 
-pub fn drawEditPane(ws: std.posix.winsize, writer: *std.Io.Writer, title: []const u8) !void {
+fn drawContent(ws: std.posix.winsize, writer: *std.Io.Writer, description: []const u8, row: usize) !void {
+    const col: usize = ws.col / 2 + 2;
+    if (@as(usize, ws.col) < col + 3) return;
+    const maxWidth: usize = @as(usize, ws.col) - col + 1;
+    var startRow = row;
+    var line: []const u8 = description;
+    while(line.len > 0) {
+        const chunk = try text.truncate(line, maxWidth);
+        if (chunk.content.len == 0) break;
+        try writer.print("\x1b[{d};{d}H{s}", .{startRow, col, chunk.content});
+        line = line[chunk.content.len..];
+        startRow += 1;
+    }
+}
+
+pub fn drawEditPane(ws: std.posix.winsize, writer: *std.Io.Writer, title: []const u8, description: []const u8) !void {
     try drawDivider(ws, writer); 
-    try drawTitle(ws, writer, title);   
+    const row = try drawTitle(ws, writer, title);  
+    try drawContent(ws, writer, description, row);
 }
 
 pub fn moveCursor(ws: std.posix.winsize, writer: *std.Io.Writer, currentMode: Mode, cursor: Position) !void {

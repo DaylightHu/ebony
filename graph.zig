@@ -63,6 +63,7 @@ pub fn createNode(nodes: *std.ArrayList(*Node), allocator: std.mem.Allocator, cu
         .name = "New Node",
         .pos = cursor,
     };
+    
     const tempBoundingBox = getBoundingBox(&tempNode);
     for (nodes.items) |node| {
         const boundingBox = getBoundingBox(node);
@@ -76,5 +77,9 @@ pub fn createNode(nodes: *std.ArrayList(*Node), allocator: std.mem.Allocator, cu
     errdefer allocator.destroy(node);
     
     node.* = tempNode;
+    
+    errdefer node.*.description.deinit(allocator);
+    
+    try node.description.appendSlice(allocator, "Hello, Ebony");
     try nodes.append(allocator, node);
 }

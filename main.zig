@@ -92,7 +92,8 @@ pub fn main(init: std.process.Init) !void {
             
             if (currentMode == .normal or currentMode == .insert) {
                 const title = if (activeNode) |node| node.name else "";
-                try renderer.drawEditPane(ws, &writer.interface, title);
+                const description = if (activeNode) |node| node.description.items else "";
+                try renderer.drawEditPane(ws, &writer.interface, title, description);
             }
             
             try renderer.moveCursor(ws, &writer.interface, currentMode, cursor);
