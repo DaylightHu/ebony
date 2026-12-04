@@ -187,7 +187,7 @@ pub const Truncated = struct {
     width: usize,
 };
 
-pub fn codepointWidth(cp: u21) usize {   
+fn codepointWidth(cp: u21) usize {   
     var left: usize = 0;
     var right: usize = double_width.len;
     while (left < right) {        
@@ -222,15 +222,15 @@ pub fn truncate(text: []const u8, maxWidth: usize) !Truncated {
     var byteEnd:usize = 0;
     
     while (iter.nextCodepoint()) |cp| {
-        const cpWidth = codepointWidth(cp)
+        const cpWidth = codepointWidth(cp);
         if (width + cpWidth > maxWidth) {
             break;
         }
-        width += cp_width;
+        width += cpWidth;
         byteEnd = iter.i;
     }
     return .{
         .content = text[0..byteEnd],
         .width = width,
-    }
+    };
 }

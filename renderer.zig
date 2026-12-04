@@ -1,6 +1,7 @@
 const std = @import("std");
 const graph = @import("graph.zig");
 const mode = @import("mode.zig");
+const text = @import("text.zig");
 
 const Position = graph.Position;
 const Node = graph.Node;
@@ -165,8 +166,33 @@ fn drawDivider(ws: std.posix.winsize, writer: *std.Io.Writer) !void {
     }
 }
 
-pub fn drawEditPane(ws: std.posix.winsize, writer: *std.Io.Writer) !void {
-    try drawDivider(ws, writer);    
+fn drawTitle(ws: std.posix.winsize, writer: *std.Io.Writer, title: []const u8) !void {
+    const col: usize = ws.col / 2 + 2;
+    // const available = ws.col - col + 1;
+    // if (available <= 2) return;
+    // 预留位置给`# `
+    // maxWidth = available - 2;  
+    if (@as(usize, ws.col) < col + 3) return;
+    const maxWidth: usize = @as(usize, ws.col) - col - 1;
+                    
+    var row: usize = 1;
+    var line: []const u8 = title;   
+    while(line.len > 0) {
+        const chunk = try text.truncate(line, maxWidth);
+        if (chunk.content.len == 0) break;
+        if (row == 1) {
+            try writer.print("\x1b[{d};{d}H# {s}", .{row, col, chunk.content});
+        } else {
+            try writer.print("\x1b[{d};{d}H  {s}", .{row, col, chunk.content});
+        }
+        line = line[chunk.content.len..];
+        row += 1;
+    }   
+}
+
+pub fn drawEditPane(ws: std.posix.winsize, writer: *std.Io.Writer, title: []const u8) !void {
+    try drawDivider(ws, writer); 
+    try drawTitle(ws, writer, title);   
 }
 
 pub fn moveCursor(ws: std.posix.winsize, writer: *std.Io.Writer, currentMode: Mode, cursor: Position) !void {
