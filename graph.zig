@@ -10,7 +10,9 @@ pub const Node = struct {
     neighbors: []const (*const Node) = &.{},
     pos: Position,
     description: std.ArrayList(u8) = .empty,
+    boxWidth: i16,
 };
+
 
 pub const BoundingBox = struct {
     center: Position,
@@ -18,20 +20,31 @@ pub const BoundingBox = struct {
     height: i16,
 };
 
-pub fn getTitle(node: *const Node) []const u8 {
-    var iter = std.mem.splitScalar(u8, node.*.description.items, '\n');
-    return iter.next() orelse "";
+pub fn initNode(pos: Position, description: std.ArrayList(u8)) !Node {
+    const titleWidth = try text.displayWidth(titleOf(description.items));
+    const maxBoxWidth: usize = @intCast(std.math.maxInt(i16));
+    if (titleWidth > maxBoxWidth - 4) return error.NodeTooWide;
+
+    return .{
+        .pos = pos,
+        .description = description,
+        .boxWidth = @intCast((titleWidth + 4) | 1),
+    };
 }
 
-pub fn getBoundingBox(node: *const Node) !BoundingBox {
-    const width = try text.displayWidth(getTitle(node));
-    const boxWidth = (width + 4) | 1;
-    if (boxWidth > std.math.maxInt(i16))
-        return error.NodeTooWide;
-    
+fn titleOf(description: []const u8) []const u8 {
+    var lines = std.mem.splitScalar(u8, description, '\n');
+    return lines.next() orelse "";
+}
+
+pub fn getTitle(node: *const Node) []const u8 {
+    return titleOf(node.description.items);
+}
+
+pub fn getBoundingBox(node: *const Node) BoundingBox {
     return .{
         .center = node.*.pos,
-        .width = @intCast(boxWidth),
+        .width = node.*.boxWidth,
         .height = 3,
     };
 }
@@ -44,7 +57,7 @@ pub fn inBoundingBox(box: BoundingBox, cursor: Position) bool {
 
 pub fn getNodeAtCursor(nodes: *std.ArrayList(*Node), cursor: Position) !*Node {
     for (nodes.items) |node| {
-        const boundingbox = try getBoundingBox(node);
+        const boundingbox = getBoundingBox(node);
         if (inBoundingBox(boundingbox, cursor)) {
             return node;
         }
@@ -60,24 +73,21 @@ fn boxesOverlap(boxa: BoundingBox, boxb: BoundingBox) bool{
 }
 
 pub fn createNode(nodes: *std.ArrayList(*Node), allocator: std.mem.Allocator, cursor: Position) !void {
-    const node = try allocator.create(Node);
-    errdefer allocator.destroy(node);
+    var description: std.ArrayList(u8) = .empty;
+    errdefer description.deinit(allocator);
 
-    node.* = .{
-        .pos = cursor,
-    };
-
-    errdefer node.description.deinit(allocator);
-
-    try node.description.appendSlice(
+    try description.appendSlice(
         allocator,
         "New Node\nHello, World! This is ur new node\n你好世界,这是你的新节点",
     );
 
-    const box = try getBoundingBox(node);
+    const node = try allocator.create(Node);
+    errdefer allocator.destroy(node);
+    node.* = try initNode(cursor, description);
 
+    const box = getBoundingBox(node);
     for (nodes.items) |other| {
-        if (boxesOverlap(box, try getBoundingBox(other))) {
+        if (boxesOverlap(box, getBoundingBox(other))) {
             return error.NodeOverlap;
         }
     }

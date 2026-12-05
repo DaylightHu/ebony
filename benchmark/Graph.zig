@@ -22,10 +22,12 @@ pub fn run(init: std.process.Init) !void {
     var title = std.ArrayList(u8).initBuffer(title_bytes);
     title.items = title_bytes;
     for (nodes, pointers, 0..) |*node, *pointer, index| {
-        node.* = .{
-            .pos = .{ .x = @intCast(index * spacing), .y = 0 },
-            .description = title,
-        };
+        node.* = try graph.initNode(.{
+            .x = @intCast(index * spacing),
+            .y = 0,
+        },
+        title,
+        );
         pointer.* = node;
     }
 
@@ -54,7 +56,6 @@ fn miss(context: Lookup) !void {
     std.mem.doNotOptimizeAway(context);
     const node = graph.getNodeAtCursor(context.nodes, context.cursor) catch |err| switch (err) {
         error.NodeNotFound => return,
-        else => return err,
     };
     std.mem.doNotOptimizeAway(node);
     return error.UnexpectedNodeHit;
