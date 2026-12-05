@@ -120,12 +120,11 @@ pub fn main(init: std.process.Init) !void {
             try renderer.clearScreen(&writer.interface);
             try renderer.drawNodes(ws, &writer.interface, nodes.items, currentMode, cursor);
             
+            const description = if (activeNode) |node| node.description.items else "";
             if (currentMode == .normal or currentMode == .insert) {
-                const description = if (activeNode) |node| node.description.items else "";
                 try renderer.drawEditPane(ws, &writer.interface, description);
             }
-            
-            try renderer.moveCursor(ws, &writer.interface, currentMode, cursor, textCursor);
+            try renderer.moveCursor(ws, &writer.interface, currentMode, cursor, textCursor, description);
             
             try writer.flush();
             dirty = false;

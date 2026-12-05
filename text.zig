@@ -187,6 +187,28 @@ pub const Truncated = struct {
     width: usize,
 };
 
+const LineBounds = struct {
+    start: usize,
+    end: usize,
+};
+
+pub fn getLineBounds(content: []const u8, offset: usize) LineBounds {
+    var start = @min(offset, content.len);
+    var end = start;
+    
+    while (start > 0 and content[start - 1] != '\n') {
+        start -= 1;
+    }
+    
+    while (end < content.len and content[end] != '\n') {
+        end += 1;
+    }
+    return .{
+        .start = start,
+        .end = end,
+    };
+}
+
 fn codepointWidth(cp: u21) usize {   
     var left: usize = 0;
     var right: usize = double_width.len;
