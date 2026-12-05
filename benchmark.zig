@@ -19,7 +19,8 @@ pub fn main(init: std.process.Init) !void {
         .x = 0,
         .y = 0,
     };
-    
+    const textCursor: usize = 0;
+        
     var node: Node = .{
         .pos = .{
             .x = 0,
@@ -39,7 +40,7 @@ pub fn main(init: std.process.Init) !void {
         writer = std.Io.Writer.fixed(&buffer);
         try renderer.clearScreen(&writer);
         try renderer.drawNodes(ws, &writer, &nodes, .graph, cursor);
-        try renderer.moveCursor(ws, &writer, .graph, cursor);
+        try renderer.moveCursor(ws, &writer, .graph, cursor, textCursor);
         
         std.mem.doNotOptimizeAway(&buffer);
         
