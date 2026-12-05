@@ -3,6 +3,7 @@ const graph = @import("graph.zig");
 const renderer = @import("renderer.zig");
 const mode = @import("mode.zig");
 const input = @import("input.zig");
+const text = @import("text.zig");
 
 const Node = graph.Node;
 const Position = graph.Position;
@@ -40,27 +41,74 @@ fn processKeyPress(key: u8, nodes: *std.ArrayList(*Node),
                 else => {},
             }
         },
-        .normal => {
-            switch(key) {
-                'i' => mode.changeMode(currentMode, .insert),
-                '\x1b' => mode.changeMode(currentMode, .graph),
-                'h' => {
-                    if (textCursor.* > 0)
-                        textCursor.* -= 1;
-                },  
-                'l' => {
-                    if (activeNode.*) |node| {
-                        const len = graph.getTitle(node).len;
-                        if (len > 0 and textCursor.* < len - 1)
-                            textCursor.* += 1;
-                    }                   
+        .normal, .insert => {
+            const content: []const u8 = if (activeNode.*) |node|
+                node.description.items
+            else
+                "";
+        
+            switch (key) {
+                'i' => {
+                    if (currentMode.* == .normal)
+                        mode.changeMode(currentMode, .insert);
                 },
-                else => {},             
-            }
-        },
-        .insert => {
-            switch(key) {
-                '\x1b' => mode.changeMode(currentMode, .normal),
+        
+                '\x1b' => {
+                    mode.changeMode(
+                        currentMode,
+                        if (currentMode.* == .insert)
+                            .normal
+                        else
+                            .graph,
+                    );
+                },
+        
+                'j', 'k' => {
+                    textCursor.* = try text.moveVertical(
+                        content,
+                        textCursor.*,
+                        key == 'j',
+                    );
+                },
+        
+                'h' => {
+                    if (currentMode.* != .normal)
+                        return false;
+        
+                    const bounds = text.getLineBounds(
+                        content, textCursor.*,
+                    );
+        
+                    if (textCursor.* > bounds.start) {
+                        textCursor.* -= 1;
+        
+                        while (textCursor.* > bounds.start and
+                            (content[textCursor.*] & 0xc0) == 0x80)
+                        {
+                            textCursor.* -= 1;
+                        }
+                    }
+                },
+        
+                'l' => {
+                    if (currentMode.* != .normal)
+                        return false;
+        
+                    const bounds = text.getLineBounds(
+                        content, textCursor.*,
+                    );
+        
+                    if (textCursor.* < bounds.end) {
+                        textCursor.* += 1;
+        
+                        while (textCursor.* < bounds.end and
+                            (content[textCursor.*] & 0xc0) == 0x80)
+                        {
+                            textCursor.* += 1;
+                        }
+                    }
+                },
+        
                 else => {},
             }
         },
