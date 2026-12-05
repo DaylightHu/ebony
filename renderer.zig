@@ -195,7 +195,7 @@ pub fn drawEditPane(ws: std.posix.winsize, writer: *std.Io.Writer, description: 
     try drawContent(ws, writer, description);
 }
 
-pub fn moveCursor(ws: std.posix.winsize, writer: *std.Io.Writer, currentMode: Mode, cursor: Position, textCursor: usize) !void {
+pub fn moveCursor(ws: std.posix.winsize, writer: *std.Io.Writer, currentMode: Mode, cursor: Position, textCursor: usize, description: []const u8) !void {
     switch (currentMode) {
         .graph => {
             const viewport = getViewport(ws, currentMode);
@@ -203,8 +203,23 @@ pub fn moveCursor(ws: std.posix.winsize, writer: *std.Io.Writer, currentMode: Mo
             try writer.print("\x1b[{d};{d}H", .{ pos.y, pos.x });
         },
         .normal, .insert => {
-            const row: usize = 1;
-            const col: usize = @as(usize, ws.col) / 2 + 2 + textCursor;
+            const offset = @min(textCursor, description.len);
+            const bounds = text.getLineBounds(description, offset);
+            
+            var row: usize = 1;
+            
+            for (description[0..bounds.start]) |byte| {
+                if (byte == '\n') {
+                    row += 1;
+                }
+            }
+            
+            // const startCol: usize = @as(usize, ws.col) / 2 + 2;
+            // const prefix = description[bounds.start..offset];
+            // const width = try text.displayWidth(prefix);
+            // const col = startCol + width;     
+            const col: usize = @as(usize, ws.col) / 2 + 2 + 
+                try text.displayWidth(description[bounds.start..offset]);
             try writer.print("\x1b[{d};{d}H", .{row, col});
         },
     }

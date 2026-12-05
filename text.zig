@@ -187,6 +187,56 @@ pub const Truncated = struct {
     width: usize,
 };
 
+const LineBounds = struct {
+    start: usize,
+    end: usize,
+};
+
+pub fn getLineBounds(content: []const u8, offset: usize) LineBounds {
+    var start = @min(offset, content.len);
+    var end = start;
+    
+    while (start > 0 and content[start - 1] != '\n') {
+        start -= 1;
+    }
+    
+    while (end < content.len and content[end] != '\n') {
+        end += 1;
+    }
+    return .{
+        .start = start,
+        .end = end,
+    };
+}
+
+pub fn moveVertical(
+    content: []const u8, offset: usize, down: bool,
+) !usize {
+    const cursor = @min(offset, content.len);
+    const bounds = getLineBounds(content, cursor);
+
+    if (down and bounds.end == content.len)
+        return cursor;
+
+    if (!down and bounds.start == 0)
+        return cursor;
+
+    const col = try displayWidth(
+        content[bounds.start..cursor],
+    );
+
+    const target = if (down)
+        getLineBounds(content, bounds.end + 1)
+    else
+        getLineBounds(content, bounds.start - 1);
+
+    const prefix = try truncate(
+        content[target.start..target.end], col,
+    );
+
+    return target.start + prefix.content.len;
+}
+
 fn codepointWidth(cp: u21) usize {   
     var left: usize = 0;
     var right: usize = double_width.len;
