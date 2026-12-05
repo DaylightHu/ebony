@@ -10,7 +10,8 @@ const Mode = mode.Mode;
 
 fn processKeyPress(key: u8, nodes: *std.ArrayList(*Node), 
                    activeNode: *?*Node, currentMode: *Mode, 
-                   allocator: std.mem.Allocator, cursor: *Position) !bool {
+                   allocator: std.mem.Allocator, 
+                   cursor: *Position, textCursor: *usize) !bool {
     switch (currentMode.*) {
         .graph => {
             switch(key) {
@@ -42,7 +43,18 @@ fn processKeyPress(key: u8, nodes: *std.ArrayList(*Node),
         .normal => {
             switch(key) {
                 'i' => mode.changeMode(currentMode, .insert),
-                '\x1b' => mode.changeMode(currentMode, .graph),  
+                '\x1b' => mode.changeMode(currentMode, .graph),
+                'h' => {
+                    if (textCursor.* > 0)
+                        textCursor.* -= 1;
+                },  
+                'l' => {
+                    if (activeNode.*) |node| {
+                        const len = graph.getTitle(node).len;
+                        if (len > 0 and textCursor.* < len - 1)
+                            textCursor.* += 1;
+                    }                   
+                },
                 else => {},             
             }
         },
@@ -88,7 +100,7 @@ pub fn main(init: std.process.Init) !void {
     var currentMode: Mode = .graph; 
             
     var cursor: graph.Position = .{ .x = 0, .y = 0 };
-    // var textCursor: usize = 0;
+    var textCursor: usize = 0;
     
     try renderer.initScreen(io);
     defer renderer.deinitScreen(io) catch {};
@@ -113,7 +125,7 @@ pub fn main(init: std.process.Init) !void {
                 try renderer.drawEditPane(ws, &writer.interface, description);
             }
             
-            try renderer.moveCursor(ws, &writer.interface, currentMode, cursor);
+            try renderer.moveCursor(ws, &writer.interface, currentMode, cursor, textCursor);
             
             try writer.flush();
             dirty = false;
@@ -122,11 +134,14 @@ pub fn main(init: std.process.Init) !void {
         if (reader.interface.bufferedLen() > 0 or try input.waitForInput(fd, 100)){
             const key = try reader.interface.takeByte();
             const previousCursor = cursor;
+            const previousTextCursor = textCursor;
             const previousMode = currentMode;
             const previousNodeCount = nodes.items.len;
-            if (try processKeyPress(key, &nodes, &activeNode, &currentMode, allocator, &cursor)) break;
+            if (try processKeyPress(key, &nodes, &activeNode, &currentMode, allocator, &cursor, &textCursor)) break;
             dirty = nodes.items.len != previousNodeCount or
-                !std.meta.eql(cursor, previousCursor) or currentMode != previousMode;
+                !std.meta.eql(cursor, previousCursor) or
+                textCursor != previousTextCursor or 
+                currentMode != previousMode;
         }
     }
 }
