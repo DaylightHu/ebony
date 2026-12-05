@@ -11,44 +11,47 @@ const Mode = mode.Mode;
 fn processKeyPress(key: u8, nodes: *std.ArrayList(*Node), 
                    activeNode: *?*Node, currentMode: *Mode, 
                    allocator: std.mem.Allocator, cursor: *Position) !bool {
-    switch (key) {
-        'h' => cursor.*.x -= 1,
-        'l' => cursor.*.x += 1,
-        'j' => cursor.*.y -= 1,
-        'k' => cursor.*.y += 1,
-        'x' => {
-            graph.createNode(nodes, allocator, cursor.*) catch |err| {
-                if (err == error.NodeOverlap) {} else {
-                    return err;
-                }
-            };
-        },
-        '\r', '\n' => {
-            if (currentMode.* != .graph) return false;
-            activeNode.* = graph.getNodeAtCursor(nodes, cursor.*) catch |err| {
-                if (err == error.NodeNotFound) {
-                    return false;
-                } else {
-                    return err;
-                }
-            };
-            mode.changeMode(currentMode, .normal);    
-        },
-        'i' => {
-            if (currentMode.* != .normal) return false;
-            mode.changeMode(currentMode, .insert);
-        },
-        '\x1b' => {
-            if (currentMode.* == .normal) {
-                mode.changeMode(currentMode, .graph);
-            } else if (currentMode.* == .insert) {
-                mode.changeMode(currentMode, .normal);
-            } else {
-                return false;
+    switch (currentMode.*) {
+        .graph => {
+            switch(key) {
+                'h' => cursor.*.x -= 1,
+                'l' => cursor.*.x += 1,
+                'j' => cursor.*.y -= 1,
+                'k' => cursor.*.y += 1,
+                'x' => {
+                    graph.createNode(nodes, allocator, cursor.*) catch |err| {
+                        if (err == error.NodeOverlap) {} else {
+                            return err;
+                        }
+                    };
+                },
+                '\r', '\n' => {
+                    activeNode.* = graph.getNodeAtCursor(nodes, cursor.*) catch |err| {
+                        if (err == error.NodeNotFound) {
+                            return false;
+                        } else {
+                            return err;
+                        }
+                    };
+                    mode.changeMode(currentMode, .normal);    
+                },
+                'q' => return true,
+                else => {},
             }
-        },   
-        'q' => return true,
-        else => {},
+        },
+        .normal => {
+            switch(key) {
+                'i' => mode.changeMode(currentMode, .insert),
+                '\x1b' => mode.changeMode(currentMode, .graph),  
+                else => {},             
+            }
+        },
+        .insert => {
+            switch(key) {
+                '\x1b' => mode.changeMode(currentMode, .normal),
+                else => {},
+            }
+        },
     }
     return false;
 }
@@ -85,6 +88,8 @@ pub fn main(init: std.process.Init) !void {
     var currentMode: Mode = .graph; 
             
     var cursor: graph.Position = .{ .x = 0, .y = 0 };
+    // var textCursor: usize = 0;
+    
     try renderer.initScreen(io);
     defer renderer.deinitScreen(io) catch {};
 
