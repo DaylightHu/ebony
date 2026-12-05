@@ -31,10 +31,10 @@ pub fn run(init: std.process.Init) !void {
     for (&nodes, &pointers, 0..) |*node, *pointer, index| {
         const col: i16 = @intCast(index % 8);
         const row: i16 = @intCast(index / 8);
-        node.* = .{
-            .pos = .{ .x = col * 14 - 49, .y = row * 4 - 14 },
-            .description = description,
-        };
+        node.* = try graph.initNode(
+            .{ .x = col * 14 - 49, .y = row * 4 - 14 },
+            description,
+        );
         pointer.* = node;
     }
 

@@ -111,7 +111,7 @@ pub fn drawNodes(ws: std.posix.winsize, writer: *std.Io.Writer, nodes: []const *
 
 pub fn drawNode(ws: std.posix.winsize, writer: *std.Io.Writer, node: *const Node, currentMode: Mode, cursor: Position) !void {
     const viewport = getViewport(ws, currentMode);
-    const box = try graph.getBoundingBox(node);       
+    const box = graph.getBoundingBox(node);       
     const pos = transform(viewport, node.pos);
 
     const left = pos.x - @divTrunc(box.width, 2);
