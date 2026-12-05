@@ -190,9 +190,20 @@ fn drawContent(ws: std.posix.winsize, writer: *std.Io.Writer, description: []con
     }
 }
 
-pub fn drawEditPane(ws: std.posix.winsize, writer: *std.Io.Writer, description: []const u8) !void {
+fn drawFlag(ws: std.posix.winsize, writer: *std.Io.Writer, currentMode: Mode) !void {
+    const col: usize = ws.col / 2 + 2;
+    const row: usize = ws.row + 1;
+    if (currentMode == .normal){
+        try writer.print("\x1b[{d};{d}H --NORMAL--", .{row, col});
+    }else { 
+        try writer.print("\x1b[{d};{d}H --INSERT--", .{row, col});        
+    }
+}
+
+pub fn drawEditPane(ws: std.posix.winsize, writer: *std.Io.Writer, description: []const u8, currentMode: Mode) !void {
     try drawDivider(ws, writer); 
     try drawContent(ws, writer, description);
+    try drawFlag(ws, writer, currentMode);
 }
 
 pub fn moveCursor(ws: std.posix.winsize, writer: *std.Io.Writer, currentMode: Mode, cursor: Position, textCursor: usize, description: []const u8) !void {
