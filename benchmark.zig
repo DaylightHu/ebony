@@ -40,7 +40,7 @@ pub fn main(init: std.process.Init) !void {
         writer = std.Io.Writer.fixed(&buffer);
         try renderer.clearScreen(&writer);
         try renderer.drawNodes(ws, &writer, &nodes, .graph, cursor);
-        try renderer.moveCursor(ws, &writer, .graph, cursor, textCursor);
+        try renderer.moveCursor(ws, &writer, .graph, cursor, textCursor, node.description.items);
         
         std.mem.doNotOptimizeAway(&buffer);
         
