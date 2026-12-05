@@ -214,6 +214,10 @@ pub fn moveCursor(ws: std.posix.winsize, writer: *std.Io.Writer, currentMode: Mo
                 }
             }
             
+            // const startCol: usize = @as(usize, ws.col) / 2 + 2;
+            // const prefix = description[bounds.start..offset];
+            // const width = try text.displayWidth(prefix);
+            // const col = startCol + width;     
             const col: usize = @as(usize, ws.col) / 2 + 2 + 
                 try text.displayWidth(description[bounds.start..offset]);
             try writer.print("\x1b[{d};{d}H", .{row, col});
