@@ -7,7 +7,7 @@ pub const Position = struct {
 };
 
 pub const Node = struct {
-    neighbors: []const (*const Node) = &.{},
+    parent: ?*const Node = null,
     pos: Position,
     description: std.ArrayList(u8) = .empty,
     boxWidth: i16,
