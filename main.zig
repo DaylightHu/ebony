@@ -9,10 +9,11 @@ const Node = graph.Node;
 const Position = graph.Position;
 const Mode = mode.Mode;
 
-fn processKeyPress(key: u8, nodes: *std.ArrayList(*Node), 
+fn processKeyPress(keyBytes: []const u8, nodes: *std.ArrayList(*Node), 
                    activeNode: *?*Node, currentMode: *Mode, 
                    allocator: std.mem.Allocator, 
                    cursor: *Position, textCursor: *usize) !bool {
+    const key = keyBytes[0];
     switch (currentMode.*) {
         .graph => {
             switch(key) {
@@ -35,6 +36,7 @@ fn processKeyPress(key: u8, nodes: *std.ArrayList(*Node),
                             return err;
                         }
                     };
+                    textCursor.* = 0;
                     mode.changeMode(currentMode, .normal);    
                 },
                 'q' => return true,
@@ -115,16 +117,15 @@ fn processKeyPress(key: u8, nodes: *std.ArrayList(*Node),
         .insert => {
             switch(key) {
                 '\x1b' => mode.changeMode(currentMode, .normal),
-                ' '...'~' => {
+                ' '...'~', 0xc2...0xf4 => {
                     const node = activeNode.* orelse return false;
-                    const bytes = [_]u8{key};
                     
-                    graph.insertText(node, allocator, textCursor.*, &bytes) catch |err| switch (err) {
+                    graph.insertText(node, allocator, textCursor.*, keyBytes) catch |err| switch (err) {
                         error.NodeTooWide => return false,
                         else => return err,
                     };
                     
-                    textCursor.* += bytes.len;
+                    textCursor.* += keyBytes.len;
                 },
                 else => {},
             }            
@@ -166,6 +167,7 @@ pub fn main(init: std.process.Init) !void {
             
     var cursor: graph.Position = .{ .x = 0, .y = 0 };
     var textCursor: usize = 0;
+    var utf8Input: input.Utf8Input = .{};
     
     try renderer.initScreen(io);
     defer renderer.deinitScreen(io) catch {};
@@ -196,12 +198,13 @@ pub fn main(init: std.process.Init) !void {
             previousWs = ws;
         }
         if (reader.interface.bufferedLen() > 0 or try input.waitForInput(fd, 100)){
-            const key = try reader.interface.takeByte();
+            const byte = try reader.interface.takeByte();
+            const keyBytes = utf8Input.push(byte) orelse continue;
             const previousCursor = cursor;
             const previousTextCursor = textCursor;
             const previousMode = currentMode;
             const previousNodeCount = nodes.items.len;
-            if (try processKeyPress(key, &nodes, &activeNode, &currentMode, allocator, &cursor, &textCursor)) break;
+            if (try processKeyPress(keyBytes, &nodes, &activeNode, &currentMode, allocator, &cursor, &textCursor)) break;
             dirty = nodes.items.len != previousNodeCount or
                 !std.meta.eql(cursor, previousCursor) or
                 textCursor != previousTextCursor or 
