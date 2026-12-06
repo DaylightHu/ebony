@@ -209,7 +209,9 @@ pub fn main(init: std.process.Init) !void {
             previous.row != ws.row or previous.col != ws.col
         else
             true;
-        
+        if (resized and currentMode == .graph) {
+            cursor = renderer.clampGraphCursor(ws, cursor);
+        }
         if (dirty or resized) {
             try renderer.clearScreen(&writer.interface);
             const movingNode = if (currentMode == .graph) pendingMove else null;
@@ -243,6 +245,7 @@ pub fn main(init: std.process.Init) !void {
             const previousNodeCount = nodes.items.len;
             
             if (try processKeyPress(keyBytes, &nodes, &activeNode, &pendingMove, &currentMode, allocator, &cursor, &textCursor)) break;
+            if (currentMode == .graph) cursor = renderer.clampGraphCursor(ws, cursor);
             if ((currentMode != previousMode) and (previousMode == .insert or currentMode == .insert)) {
                 const style: u8 = if (currentMode == .insert) 6 else 2;
                 try renderer.setCursorStyle(io, style);
