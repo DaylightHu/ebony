@@ -77,6 +77,25 @@ fn getViewport(ws: std.posix.winsize, currentMode: Mode) Viewport{
     }
 }
 
+pub fn clampGraphCursor(ws: std.posix.winsize, cursor: Position) Position {
+    if (ws.col == 0 or ws.row == 0) return cursor;
+    
+    const viewport = getViewport(ws, .graph);
+    const origin = transform(viewport, .{
+        .x = 0,
+        .y = 0,
+    });
+    const minX = viewport.left - origin.x;
+    const maxX = viewport.right - origin.x;
+    const minY = @as(i32, origin.y) - viewport.bottom;
+    const maxY = @as(i32, origin.y) - viewport.top;
+
+    return .{
+        .x = @intCast(std.math.clamp(@as(i32, cursor.x), minX, maxX)),
+        .y = @intCast(std.math.clamp(@as(i32, cursor.y), minY, maxY)),
+    };
+}
+
 const Border = struct {
     top_left: []const u8,
     top_right: []const u8,
