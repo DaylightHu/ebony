@@ -111,3 +111,30 @@ pub fn insertText(node: *Node ,allocator: std.mem.Allocator, offset: usize, byte
         node.*.boxWidth = try boxWidthForTitle(getTitle(node));
     }
 }
+
+pub fn deleteText(node: *Node, offset: usize) !usize {
+    const content = node.*.description.items;
+    if (offset > content.len or (offset < content.len and (content[offset] & 0xc0) == 0x80))
+        return error.InvaildTextOffset;
+    if (offset == 0) return 0;
+    
+    var start = offset - 1;
+    while (start > 0 and (content[start] & 0xc0) == 0x80) {
+        start -= 1;
+    } 
+    
+    const editsTitle = start <= getTitle(node).len;
+    const removedLen = offset - start;
+    
+    var saved: [4]u8 = undefined;
+    if (removedLen > saved.len) return error.InvalidUtf8;
+    @memcpy(saved[0..removedLen], content[start..offset]);
+
+    node.description.replaceRangeAssumeCapacity(start, removedLen, "");
+    errdefer node.description.insertSliceAssumeCapacity(start, saved[0..removedLen]);
+
+    if (editsTitle) {
+        node.boxWidth = try boxWidthForTitle(getTitle(node));
+    }
+    return start;
+}

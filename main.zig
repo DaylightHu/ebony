@@ -127,6 +127,13 @@ fn processKeyPress(keyBytes: []const u8, nodes: *std.ArrayList(*Node),
                     
                     textCursor.* += keyBytes.len;
                 },
+                '\x08', '\x7f' => {
+                    const node = activeNode.* orelse return false;
+                    textCursor.* = graph.deleteText(node, textCursor.*) catch |err| switch (err) {
+                        error.NodeTooWide => return false,
+                        else => return err,
+                    };
+                },
                 else => {},
             }            
         }
