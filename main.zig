@@ -212,12 +212,16 @@ pub fn main(init: std.process.Init) !void {
         
         if (dirty or resized) {
             try renderer.clearScreen(&writer.interface);
-            if (currentMode == .graph) {
-                if (pendingMove) |node| {
-                    try  renderer.drawMovePreview(ws, &writer.interface, node, cursor);
-                }
+            const movingNode = if (currentMode == .graph) pendingMove else null;
+
+            for (nodes.items) |node| {
+                if (node == movingNode) continue;
+                try renderer.drawNode(ws, &writer.interface, node, currentMode, cursor);
             }
-            try renderer.drawNodes(ws, &writer.interface, nodes.items, currentMode, cursor);
+
+            if (movingNode) |node| {
+                try renderer.drawMovePreview(ws, &writer.interface, node, cursor);
+            }
             
             const description = if (activeNode) |node| node.description.items else "";
             if (currentMode == .normal or currentMode == .insert) {
