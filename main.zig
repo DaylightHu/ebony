@@ -117,10 +117,11 @@ fn processKeyPress(keyBytes: []const u8, nodes: *std.ArrayList(*Node),
         .insert => {
             switch(key) {
                 '\x1b' => mode.changeMode(currentMode, .normal),
-                ' '...'~', 0xc2...0xf4 => {
+                '\r', '\n', ' '...'~', 0xc2...0xf4 => {
                     const node = activeNode.* orelse return false;
+                    const bytes: []const u8 = if (key == '\r') "\n" else keyBytes;
                     
-                    graph.insertText(node, allocator, textCursor.*, keyBytes) catch |err| switch (err) {
+                    graph.insertText(node, allocator, textCursor.*, bytes) catch |err| switch (err) {
                         error.NodeTooWide => return false,
                         else => return err,
                     };
