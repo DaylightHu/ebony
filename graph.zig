@@ -20,17 +20,6 @@ pub const BoundingBox = struct {
     height: i16,
 };
 
-pub fn initNode(pos: Position, description: std.ArrayList(u8)) !Node {
-    const titleWidth = try text.displayWidth(titleOf(description.items));
-    const maxBoxWidth: usize = @intCast(std.math.maxInt(i16));
-    if (titleWidth > maxBoxWidth - 4) return error.NodeTooWide;
-
-    return .{
-        .pos = pos,
-        .description = description,
-        .boxWidth = @intCast((titleWidth + 4) | 1),
-    };
-}
 
 fn titleOf(description: []const u8) []const u8 {
     var lines = std.mem.splitScalar(u8, description, '\n');
@@ -39,6 +28,21 @@ fn titleOf(description: []const u8) []const u8 {
 
 pub fn getTitle(node: *const Node) []const u8 {
     return titleOf(node.description.items);
+}
+
+fn boxWidthForTitle(title: []const u8) !i16 {
+    const titleWidth = try text.displayWidth(title);
+    const maxBoxWidth: usize = @intCast(std.math.maxInt(i16));
+    if (titleWidth > maxBoxWidth - 4) return error.NodeTooWide;
+    return @intCast((titleWidth + 4) | 1);
+}
+
+pub fn initNode(pos: Position, description: std.ArrayList(u8)) !Node {
+    return .{
+        .pos = pos,
+        .description = description,
+        .boxWidth = try boxWidthForTitle(titleOf(description.items)),
+    };
 }
 
 pub fn getBoundingBox(node: *const Node) BoundingBox {
@@ -93,4 +97,17 @@ pub fn createNode(nodes: *std.ArrayList(*Node), allocator: std.mem.Allocator, cu
     }
 
     try nodes.append(allocator, node);
+}
+
+pub fn insertText(node: *Node ,allocator: std.mem.Allocator, offset: usize, bytes: []const u8) !void {
+    if (offset > node.*.description.items.len) return error.InvalidTextOffset;
+    
+    const editsTitle = (offset <= getTitle(node).len);
+    
+    try node.*.description.insertSlice(allocator, offset, bytes);
+    errdefer node.*.description.replaceRangeAssumeCapacity(offset, bytes.len, "");
+    
+    if (editsTitle) {
+        node.*.boxWidth = try boxWidthForTitle(getTitle(node));
+    }
 }
