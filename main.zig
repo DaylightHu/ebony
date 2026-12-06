@@ -21,7 +21,7 @@ fn processKeyPress(keyBytes: []const u8, nodes: *std.ArrayList(*Node),
                 'l' => cursor.*.x += 1,
                 'j' => cursor.*.y -= 1,
                 'k' => cursor.*.y += 1,
-                'x' => {
+                'a' => {
                     graph.createNode(nodes, allocator, cursor.*) catch |err| {
                         if (err == error.NodeOverlap) {} else {
                             return err;
