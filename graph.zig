@@ -37,12 +37,65 @@ fn boxWidthForTitle(title: []const u8) !i16 {
     return @intCast((titleWidth + 4) | 1);
 }
 
+fn updateTitleBox(nodes: []const *Node, node: *Node) !void {
+    var candidate = getBoundingBox(node);
+    candidate.width = try boxWidthForTitle(getTitle(node));
+
+    if (candidate.width > node.boxWidth) {
+        for (nodes) |other| {
+            if (other == node) continue;
+            if (boxesOverlap(candidate, getBoundingBox(other))) {
+                return error.NodeOverlap;
+            }
+        }
+    }
+
+    node.boxWidth = candidate.width;
+}
+
 pub fn initNode(pos: Position, description: std.ArrayList(u8)) !Node {
     return .{
         .pos = pos,
         .description = description,
         .boxWidth = try boxWidthForTitle(titleOf(description.items)),
     };
+}
+
+pub fn createNode(nodes: *std.ArrayList(*Node), allocator: std.mem.Allocator, cursor: Position) !void {
+    var description: std.ArrayList(u8) = .empty;
+    errdefer description.deinit(allocator);
+
+    try description.appendSlice(
+        allocator,
+        "New Node\nHello, World! This is ur new node\n你好世界,这是你的新节点",
+    );
+
+    const node = try allocator.create(Node);
+    errdefer allocator.destroy(node);
+    node.* = try initNode(cursor, description);
+
+    const box = getBoundingBox(node);
+    for (nodes.items) |other| {
+        if (boxesOverlap(box, getBoundingBox(other))) {
+            return error.NodeOverlap;
+        }
+    }
+
+    try nodes.append(allocator, node);
+}
+
+pub fn moveNode(nodes: []const *Node, node: *Node, destination: Position) !void {
+    var destinationBox = getBoundingBox(node);
+    destinationBox.center = destination;
+
+    for (nodes) |other| {
+        if (other == node) continue;
+        if (boxesOverlap(destinationBox, getBoundingBox(other))) {
+            return error.NodeOverlap;
+        }
+    }
+
+    node.pos = destination;
 }
 
 pub fn getBoundingBox(node: *const Node) BoundingBox {
@@ -76,30 +129,7 @@ fn boxesOverlap(boxa: BoundingBox, boxb: BoundingBox) bool{
         @abs(dy) <= @abs(@divTrunc(boxa.height, 2)) + @abs(@divTrunc(boxb.height, 2));
 }
 
-pub fn createNode(nodes: *std.ArrayList(*Node), allocator: std.mem.Allocator, cursor: Position) !void {
-    var description: std.ArrayList(u8) = .empty;
-    errdefer description.deinit(allocator);
-
-    try description.appendSlice(
-        allocator,
-        "New Node\nHello, World! This is ur new node\n你好世界,这是你的新节点",
-    );
-
-    const node = try allocator.create(Node);
-    errdefer allocator.destroy(node);
-    node.* = try initNode(cursor, description);
-
-    const box = getBoundingBox(node);
-    for (nodes.items) |other| {
-        if (boxesOverlap(box, getBoundingBox(other))) {
-            return error.NodeOverlap;
-        }
-    }
-
-    try nodes.append(allocator, node);
-}
-
-pub fn insertText(node: *Node ,allocator: std.mem.Allocator, offset: usize, bytes: []const u8) !void {
+pub fn insertText(nodes: []const *Node, node: *Node, allocator: std.mem.Allocator, offset: usize, bytes: []const u8) !void {
     if (offset > node.*.description.items.len) return error.InvalidTextOffset;
     
     const editsTitle = (offset <= getTitle(node).len);
@@ -108,11 +138,11 @@ pub fn insertText(node: *Node ,allocator: std.mem.Allocator, offset: usize, byte
     errdefer node.*.description.replaceRangeAssumeCapacity(offset, bytes.len, "");
     
     if (editsTitle) {
-        node.*.boxWidth = try boxWidthForTitle(getTitle(node));
+        try updateTitleBox(nodes, node);
     }
 }
 
-pub fn deleteText(node: *Node, offset: usize) !usize {
+pub fn deleteText(nodes: []const *Node, node: *Node, offset: usize) !usize {
     const content = node.*.description.items;
     if (offset > content.len or (offset < content.len and (content[offset] & 0xc0) == 0x80))
         return error.InvaildTextOffset;
@@ -134,7 +164,7 @@ pub fn deleteText(node: *Node, offset: usize) !usize {
     errdefer node.description.insertSliceAssumeCapacity(start, saved[0..removedLen]);
 
     if (editsTitle) {
-        node.boxWidth = try boxWidthForTitle(getTitle(node));
+        try updateTitleBox(nodes, node);
     }
     return start;
 }

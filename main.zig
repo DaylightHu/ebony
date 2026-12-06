@@ -10,7 +10,8 @@ const Position = graph.Position;
 const Mode = mode.Mode;
 
 fn processKeyPress(keyBytes: []const u8, nodes: *std.ArrayList(*Node), 
-                   activeNode: *?*Node, currentMode: *Mode, 
+                   activeNode: *?*Node, pendingMove: *?*Node,
+                   currentMode: *Mode, 
                    allocator: std.mem.Allocator, 
                    cursor: *Position, textCursor: *usize) !bool {
     const key = keyBytes[0];
@@ -28,6 +29,19 @@ fn processKeyPress(keyBytes: []const u8, nodes: *std.ArrayList(*Node),
                         }
                     };
                 },
+                'x' => {
+                    pendingMove.* = graph.getNodeAtCursor(nodes, cursor.*) catch return false;
+                },
+                'p' => {
+                    const node = pendingMove.* orelse return false;
+                    graph.moveNode(nodes.items, node, cursor.*) catch |err| {
+                        if (err == error.NodeOverlap) {} else {
+                            return err;
+                        }                       
+                    };
+                    pendingMove.* = null;   
+                },
+                '\x1b' => pendingMove.* = null,
                 '\r', '\n' => {
                     activeNode.* = graph.getNodeAtCursor(nodes, cursor.*) catch |err| {
                         if (err == error.NodeNotFound) {
@@ -121,18 +135,24 @@ fn processKeyPress(keyBytes: []const u8, nodes: *std.ArrayList(*Node),
                     const node = activeNode.* orelse return false;
                     const bytes: []const u8 = if (key == '\r') "\n" else keyBytes;
                     
-                    graph.insertText(node, allocator, textCursor.*, bytes) catch |err| switch (err) {
-                        error.NodeTooWide => return false,
-                        else => return err,
+                    graph.insertText(nodes.items, node, allocator, textCursor.*, bytes) catch |err| {
+                        if (err == error.NodeOverlap or err == error.NodeTooWide) {
+                            return false;
+                        } else {
+                            return err;
+                        }
                     };
                     
                     textCursor.* += keyBytes.len;
                 },
                 '\x08', '\x7f' => {
                     const node = activeNode.* orelse return false;
-                    textCursor.* = graph.deleteText(node, textCursor.*) catch |err| switch (err) {
-                        error.NodeTooWide => return false,
-                        else => return err,
+                    textCursor.* = graph.deleteText(nodes.items, node,textCursor.*) catch |err| {                       
+                        if (err == error.NodeOverlap or err == error.NodeTooWide) {
+                            return false;
+                        } else {
+                            return err;
+                        }
                     };
                 },
                 else => {},
@@ -171,6 +191,7 @@ pub fn main(init: std.process.Init) !void {
     }
     
     var activeNode: ?*Node = null;
+    var pendingMove: ?*Node = null;
     var currentMode: Mode = .graph; 
             
     var cursor: graph.Position = .{ .x = 0, .y = 0 };
@@ -211,9 +232,10 @@ pub fn main(init: std.process.Init) !void {
             const previousCursor = cursor;
             const previousTextCursor = textCursor;
             const previousMode = currentMode;
+            const previousPendingMove = pendingMove;
             const previousNodeCount = nodes.items.len;
             
-            if (try processKeyPress(keyBytes, &nodes, &activeNode, &currentMode, allocator, &cursor, &textCursor)) break;
+            if (try processKeyPress(keyBytes, &nodes, &activeNode, &pendingMove, &currentMode, allocator, &cursor, &textCursor)) break;
             if ((currentMode != previousMode) and (previousMode == .insert or currentMode == .insert)) {
                 const style: u8 = if (currentMode == .insert) 6 else 2;
                 try renderer.setCursorStyle(io, style);
@@ -221,7 +243,8 @@ pub fn main(init: std.process.Init) !void {
             dirty = nodes.items.len != previousNodeCount or
                 !std.meta.eql(cursor, previousCursor) or
                 textCursor != previousTextCursor or 
-                currentMode != previousMode;
+                currentMode != previousMode or
+                pendingMove != previousPendingMove;
         }
     }
 }
