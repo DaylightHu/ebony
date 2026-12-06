@@ -35,9 +35,7 @@ fn processKeyPress(keyBytes: []const u8, nodes: *std.ArrayList(*Node),
                 'p' => {
                     const node = pendingMove.* orelse return false;
                     graph.moveNode(nodes.items, node, cursor.*) catch |err| {
-                        if (err == error.NodeOverlap) {} else {
-                            return err;
-                        }                       
+                        if (err == error.NodeOverlap) return false;
                     };
                     pendingMove.* = null;   
                 },
@@ -214,6 +212,11 @@ pub fn main(init: std.process.Init) !void {
         
         if (dirty or resized) {
             try renderer.clearScreen(&writer.interface);
+            if (currentMode == .graph) {
+                if (pendingMove) |node| {
+                    try  renderer.drawMovePreview(ws, &writer.interface, node, cursor);
+                }
+            }
             try renderer.drawNodes(ws, &writer.interface, nodes.items, currentMode, cursor);
             
             const description = if (activeNode) |node| node.description.items else "";

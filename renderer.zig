@@ -102,6 +102,14 @@ const heavyBorder: Border = .{
     .horizontal = "\u{2501}",
     .vertical = "\u{2503}",
 };
+const dashedBorder: Border = .{
+    .top_left = "\u{250C}",
+    .top_right = "\u{2510}",
+    .bottom_left = "\u{2514}",
+    .bottom_right = "\u{2518}",
+    .horizontal = "\u{2504}",
+    .vertical = "\u{2506}",
+};
 
 pub fn drawNodes(ws: std.posix.winsize, writer: *std.Io.Writer, nodes: []const *Node, currentMode: Mode, cursor: Position) !void {
     for (nodes) |node| {
@@ -110,9 +118,25 @@ pub fn drawNodes(ws: std.posix.winsize, writer: *std.Io.Writer, nodes: []const *
 }
 
 pub fn drawNode(ws: std.posix.winsize, writer: *std.Io.Writer, node: *const Node, currentMode: Mode, cursor: Position) !void {
-    const viewport = getViewport(ws, currentMode);
-    const box = graph.getBoundingBox(node);       
-    const pos = transform(viewport, node.pos);
+    try drawBox(getViewport(ws, currentMode), writer, graph.getBoundingBox(node), cursor, node);
+}
+
+pub fn drawMovePreview(ws: std.posix.winsize, writer: *std.Io.Writer, node: *const Node, cursor: Position) !void {
+    if (cursor.x == node.pos.x and cursor.y == node.pos.y) return;
+
+    var box = graph.getBoundingBox(node);
+    box.center = cursor;
+    try drawBox(getViewport(ws, .graph), writer, box, cursor, null);
+}
+
+fn drawBox(
+    viewport: Viewport,
+    writer: *std.Io.Writer,
+    box: graph.BoundingBox,
+    cursor: Position,
+    node: ?*const Node,
+) !void {
+    const pos = transform(viewport, box.center);
 
     const left = pos.x - @divTrunc(box.width, 2);
     const right = pos.x + @divTrunc(box.width, 2);
@@ -124,10 +148,12 @@ pub fn drawNode(ws: std.posix.winsize, writer: *std.Io.Writer, node: *const Node
     const inner_width: usize = @intCast(box.width - 2);
     const inner_height: usize = @intCast(box.height - 2);
                                
-    const border: Border = if (graph.inBoundingBox(box, cursor))
+    const border: Border = if (node == null)
+        dashedBorder
+    else if (graph.inBoundingBox(box, cursor))
         heavyBorder
     else
-        lightBorder;        
+        lightBorder;
     // 绘制顶框
     // Draw top border
     try writer.print("\x1b[{d};{d}H{s}", .{ top, left, border.top_left });
@@ -141,9 +167,8 @@ pub fn drawNode(ws: std.posix.winsize, writer: *std.Io.Writer, node: *const Node
     for (0..inner_height) |i| {
         const offset: i16 = @intCast(i);
         const row = top + 1 + offset;
-        if (i == inner_height / 2) {
-            try writer.print("\x1b[{d};{d}H{s} {s}", .{ row, left, border.vertical, 
-            graph.getTitle(node)});
+        if (i == inner_height / 2 and node != null) {
+            try writer.print("\x1b[{d};{d}H{s} {s}", .{ row, left, border.vertical, graph.getTitle(node.?) });
         } else {
             try writer.print("\x1b[{d};{d}H{s}", .{ row, left, border.vertical });
         }
