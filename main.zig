@@ -212,7 +212,12 @@ pub fn main(init: std.process.Init) !void {
             const previousTextCursor = textCursor;
             const previousMode = currentMode;
             const previousNodeCount = nodes.items.len;
+            
             if (try processKeyPress(keyBytes, &nodes, &activeNode, &currentMode, allocator, &cursor, &textCursor)) break;
+            if ((currentMode != previousMode) and (previousMode == .insert or currentMode == .insert)) {
+                const style: u8 = if (currentMode == .insert) 6 else 2;
+                try renderer.setCursorStyle(io, style);
+            }
             dirty = nodes.items.len != previousNodeCount or
                 !std.meta.eql(cursor, previousCursor) or
                 textCursor != previousTextCursor or 
