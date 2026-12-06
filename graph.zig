@@ -13,7 +13,6 @@ pub const Node = struct {
     boxWidth: i16,
 };
 
-
 pub const BoundingBox = struct {
     center: Position,
     width: i16,
@@ -113,11 +112,24 @@ pub fn inBoundingBox(box: BoundingBox, cursor: Position) bool {
 }
 
 pub fn getNodeAtCursor(nodes: *std.ArrayList(*Node), cursor: Position) !*Node {
-    for (nodes.items) |node| {
-        const boundingbox = getBoundingBox(node);
-        if (inBoundingBox(boundingbox, cursor)) {
-            return node;
-        }
+    const index = try getNodeIndexAtCursor(nodes.items, cursor);
+    return nodes.items[index];
+}
+
+// Transfers ownership of the removed node to the caller.
+pub fn removeNodeAtCursor(nodes: *std.ArrayList(*Node), cursor: Position) error{NodeNotFound}!*Node {
+    const index = try getNodeIndexAtCursor(nodes.items, cursor);
+    return nodes.orderedRemove(index);
+}
+
+pub fn destroyNode(node: *Node, allocator: std.mem.Allocator) void {
+    node.description.deinit(allocator);
+    allocator.destroy(node);
+}
+
+fn getNodeIndexAtCursor(nodes: []const *Node, cursor: Position) error{NodeNotFound}!usize {
+    for (nodes, 0..) |node, index| {
+        if (inBoundingBox(getBoundingBox(node), cursor)) return index;
     }
     return error.NodeNotFound;
 }

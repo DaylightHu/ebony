@@ -29,6 +29,12 @@ fn processKeyPress(keyBytes: []const u8, nodes: *std.ArrayList(*Node),
                         }
                     };
                 },
+                'd' => {
+                    const node = graph.removeNodeAtCursor(nodes, cursor.*) catch return false;
+                    if (activeNode.* == node) activeNode.* = null;
+                    if (pendingMove.* == node) pendingMove.* = null;
+                    graph.destroyNode(node, allocator);
+                },
                 'x' => {
                     pendingMove.* = graph.getNodeAtCursor(nodes, cursor.*) catch return false;
                 },
@@ -182,8 +188,7 @@ pub fn main(init: std.process.Init) !void {
     var nodes: std.ArrayList(*Node) = .empty;
     defer {
         for (nodes.items) |node| {
-            node.description.deinit(allocator);
-            allocator.destroy(node);
+            graph.destroyNode(node, allocator);
         }
         nodes.deinit(allocator);
     }
