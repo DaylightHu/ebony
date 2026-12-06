@@ -41,7 +41,7 @@ fn processKeyPress(key: u8, nodes: *std.ArrayList(*Node),
                 else => {},
             }
         },
-        .normal, .insert => {
+        .normal => {
             const content: []const u8 = if (activeNode.*) |node|
                 node.description.items
             else
@@ -112,6 +112,23 @@ fn processKeyPress(key: u8, nodes: *std.ArrayList(*Node),
                 else => {},
             }
         },
+        .insert => {
+            switch(key) {
+                '\x1b' => mode.changeMode(currentMode, .normal),
+                ' '...'~' => {
+                    const node = activeNode.* orelse return false;
+                    const bytes = [_]u8{key};
+                    
+                    graph.insertText(node, allocator, textCursor.*, &bytes) catch |err| switch (err) {
+                        error.NodeTooWide => return false,
+                        else => return err,
+                    };
+                    
+                    textCursor.* += bytes.len;
+                },
+                else => {},
+            }            
+        }
     }
     return false;
 }
