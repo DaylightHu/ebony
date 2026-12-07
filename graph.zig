@@ -125,17 +125,17 @@ pub fn inBoundingBox(box: BoundingBox, cursor: Position) bool {
 
 pub fn getNodeAtCursor(nodes: *std.ArrayList(*Node), cursor: Position) !*Node {
     const index = try getNodeIndexAtCursor(nodes.items, cursor);
-    const removed = nodes.orderedRemove(index);
-    for (nodes.*.items) |node| {
-        if (node.parent == removed) node.parent = null;
-    }
-    return removed;
+    return nodes.items[index];
 }
 
 // Transfers ownership of the removed node to the caller.
 pub fn removeNodeAtCursor(nodes: *std.ArrayList(*Node), cursor: Position) error{NodeNotFound}!*Node {
     const index = try getNodeIndexAtCursor(nodes.items, cursor);
-    return nodes.orderedRemove(index);
+    const removed = nodes.orderedRemove(index);
+    for (nodes.items) |node| {
+        if (node.parent == removed) node.parent = null;
+    }
+    return removed;
 }
 
 pub fn destroyNode(node: *Node, allocator: std.mem.Allocator) void {
@@ -202,7 +202,7 @@ pub fn setParent(nodes: []const *Node, child: *Node, title: []const u8) error {
 } !void {
     var match: ?*const Node = null;
     for (nodes) |node| {
-        if (std.mem.eql(u8, getTitle(node), title)) continue;
+        if (!std.mem.eql(u8, getTitle(node), title)) continue;
         if (match != null) return error.AmbiguiousParentTitle;
         match = node;
     }
