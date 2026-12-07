@@ -13,12 +13,24 @@ pub const Node = struct {
     boxWidth: i16,
 };
 
+pub const Edge = struct {
+    parentCenter: Position,
+    childCenter: Position,
+};
+
 pub const BoundingBox = struct {
     center: Position,
     width: i16,
     height: i16,
 };
 
+pub fn getEdge(child: *const Node) ?Edge {
+    const parent = child.parent orelse return null;
+    return .{
+        .parentCenter = parent.pos,
+        .childCenter = child.pos,
+    };
+}
 
 fn titleOf(description: []const u8) []const u8 {
     var lines = std.mem.splitScalar(u8, description, '\n');
@@ -113,7 +125,11 @@ pub fn inBoundingBox(box: BoundingBox, cursor: Position) bool {
 
 pub fn getNodeAtCursor(nodes: *std.ArrayList(*Node), cursor: Position) !*Node {
     const index = try getNodeIndexAtCursor(nodes.items, cursor);
-    return nodes.items[index];
+    const removed = nodes.orderedRemove(index);
+    for (nodes.*.items) |node| {
+        if (node.parent == removed) node.parent = null;
+    }
+    return removed;
 }
 
 // Transfers ownership of the removed node to the caller.
@@ -179,4 +195,24 @@ pub fn deleteText(nodes: []const *Node, node: *Node, offset: usize) !usize {
         try updateTitleBox(nodes, node);
     }
     return start;
+}
+
+pub fn setParent(nodes: []const *Node, child: *Node, title: []const u8) error {
+    ParentNotFound, AmbiguiousParentTitle, ParentAlreadySet, ParentCycle,
+} !void {
+    var match: ?*const Node = null;
+    for (nodes) |node| {
+        if (std.mem.eql(u8, getTitle(node), title)) continue;
+        if (match != null) return error.AmbiguiousParentTitle;
+        match = node;
+    }
+    const parent = match orelse return error.ParentNotFound;
+    if (child.parent == parent) return;
+    if (child.parent != null) return error.ParentAlreadySet;
+    
+    var ancestor: ?*const Node = parent;
+    while (ancestor) |node|: (ancestor = node.parent) {
+        if (node == child) return error.ParentCycle;
+    }
+    child.parent = parent;
 }

@@ -9,11 +9,17 @@ const Node = graph.Node;
 const Position = graph.Position;
 const Mode = mode.Mode;
 
-fn processKeyPress(keyBytes: []const u8, nodes: *std.ArrayList(*Node), 
-                   activeNode: *?*Node, pendingMove: *?*Node,
-                   currentMode: *Mode, 
-                   allocator: std.mem.Allocator, 
-                   cursor: *Position, textCursor: *usize) !bool {
+fn processKeyPress(
+    keyBytes: []const u8, 
+    nodes: *std.ArrayList(*Node), 
+    activeNode: *?*Node, 
+    pendingMove: *?*Node,
+    currentMode: *Mode, 
+    allocator: std.mem.Allocator, 
+    cursor: *Position, 
+    textCursor: *usize,
+    editMessage: *[]const u8,
+    ) !bool {
     const key = keyBytes[0];
     switch (currentMode.*) {
         .graph => {
@@ -71,6 +77,28 @@ fn processKeyPress(keyBytes: []const u8, nodes: *std.ArrayList(*Node),
                 'i' => {
                     if (currentMode.* == .normal)
                         mode.changeMode(currentMode, .insert);
+                },
+                '\r', '\n' => {
+                    const child = activeNode.* orelse return false;
+                    const bounds = text.getLineBounds(content, textCursor.*);
+                    if (bounds.start == 0) return false;
+                    const line = std.mem.trim(u8, content[bounds.start..bounds.end], "\t\r");
+                    if (!std.mem.startsWith(u8, line, "->")) return false;
+                    const title = std.mem.trim(u8, line[2..], "\t\r");
+                    if (title.len == 0) {
+                        editMessage.* = "Expected -> <title>";
+                        return false;
+                    }
+                    graph.setParent(nodes.items, child, title) catch |err| {
+                        editMessage.* = switch (err) {
+                            error.ParentNotFound => "Parent title not found",
+                            error.AmbiguiousParentTitle => "Duplicate parent title: rename a node",
+                            error.ParentAlreadySet => "Node already set",
+                            error.ParentCycle => "Link could create a cycle",
+                        };
+                        return false;
+                    };
+                    editMessage.* = "Parent linked";            
                 },
         
                 '\x1b' => {
@@ -199,8 +227,9 @@ pub fn main(init: std.process.Init) !void {
             
     var cursor: graph.Position = .{ .x = 0, .y = 0 };
     var textCursor: usize = 0;
+    var editMessage: []const u8 = "";
     var utf8Input: input.Utf8Input = .{};
-    
+               
     try renderer.initScreen(io);
     defer renderer.deinitScreen(io) catch {};
 
@@ -233,6 +262,9 @@ pub fn main(init: std.process.Init) !void {
             const description = if (activeNode) |node| node.description.items else "";
             if (currentMode == .normal or currentMode == .insert) {
                 try renderer.drawEditPane(ws, &writer.interface, description, currentMode);
+                if (editMessage.len != 0) {
+                    try renderer.drawEditMessage(ws, &writer.interface, editMessage);
+                }
             }
             try renderer.moveCursor(ws, &writer.interface, currentMode, cursor, textCursor, description);
             
@@ -248,8 +280,10 @@ pub fn main(init: std.process.Init) !void {
             const previousMode = currentMode;
             const previousPendingMove = pendingMove;
             const previousNodeCount = nodes.items.len;
+            const previousEditMessage = editMessage;
+            editMessage = "";
             
-            if (try processKeyPress(keyBytes, &nodes, &activeNode, &pendingMove, &currentMode, allocator, &cursor, &textCursor)) break;
+            if (try processKeyPress(keyBytes, &nodes, &activeNode, &pendingMove, &currentMode, allocator, &cursor, &textCursor, &editMessage)) break;
             if (currentMode == .graph) cursor = renderer.clampGraphCursor(ws, cursor);
             if ((currentMode != previousMode) and (previousMode == .insert or currentMode == .insert)) {
                 const style: u8 = if (currentMode == .insert) 6 else 2;
@@ -259,7 +293,8 @@ pub fn main(init: std.process.Init) !void {
                 !std.meta.eql(cursor, previousCursor) or
                 textCursor != previousTextCursor or 
                 currentMode != previousMode or
-                pendingMove != previousPendingMove;
+                pendingMove != previousPendingMove or
+                !std.mem.eql(u8, editMessage, previousEditMessage);
         }
     }
 }

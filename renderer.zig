@@ -244,6 +244,14 @@ pub fn drawEditPane(ws: std.posix.winsize, writer: *std.Io.Writer, description: 
     try drawFlag(ws, writer, currentMode);
 }
 
+pub fn drawEditMessage(ws: std.posix.winsize, writer: *std.Io.Writer, message: []const u8) !void {
+    const col: usize = ws.col / 2 + 2;
+    if (ws.row == 0 or ws.col <= col) return;
+
+    const visible = try text.truncate(message, ws.col - col);
+    try writer.print("\x1b[{d};{d}H\x1b[K{s}", .{ ws.row, col, visible.content });
+}
+
 pub fn moveCursor(ws: std.posix.winsize, writer: *std.Io.Writer, currentMode: Mode, cursor: Position, textCursor: usize, description: []const u8) !void {
     switch (currentMode) {
         .graph => {
