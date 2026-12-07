@@ -142,22 +142,12 @@ pub fn drawMovePreview(ws: std.posix.winsize, writer: *std.Io.Writer, node: *con
     try drawBox(getViewport(ws, .graph), writer, box, node, heavyBorder, true);
 }
 
-fn drawBox(
-    viewport: Viewport,
-    writer: *std.Io.Writer,
-    box: graph.BoundingBox,
-    node: *const Node,
-    border: Border,
-    comptime is_preview: bool,
-) !void {
-    const pos = transform(viewport, box.center);
-
-    const left = pos.x - @divTrunc(box.width, 2);
-    const right = pos.x + @divTrunc(box.width, 2);
-    const top = pos.y - @divTrunc(box.height, 2);
-    const bottom = pos.y + @divTrunc(box.height, 2);
-
-    if (left < viewport.left or top < viewport.top or right > viewport.right or bottom > viewport.bottom) return;
+fn drawBox(viewport: Viewport, writer: *std.Io.Writer, box: graph.BoundingBox, node: *const Node, border: Border, comptime is_preview: bool) !void {
+    const bounds = visibleBoxBounds(viewport, box) orelse return;
+    const left = bounds.left;
+    const right = bounds.right;
+    const top = bounds.top;
+    const bottom = bounds.bottom;
 
     const inner_width: usize = @intCast(box.width - 2);
     const inner_height: usize = @intCast(box.height - 2);
@@ -250,6 +240,135 @@ pub fn drawEditMessage(ws: std.posix.winsize, writer: *std.Io.Writer, message: [
 
     const visible = try text.truncate(message, ws.col - col);
     try writer.print("\x1b[{d};{d}H\x1b[K{s}", .{ ws.row, col, visible.content });
+}
+
+pub fn drawEdges(ws: std.posix.winsize, writer: *std.Io.Writer, nodes: []const *Node, movingNode: ?*const Node, cursor: Position, 
+                 allocator: std.mem.Allocator, scratch: *std.ArrayList(u8)) !void {
+    const viewport = getViewport(ws, .graph);
+    const cols: usize = ws.col;
+    const rows: usize = ws.row;
+    if (cols == 0 or rows == 0) return;
+    
+    var cells: []u8 = &.{};
+    var inkBounds: Viewport = .{
+        .left = viewport.left,
+        .right = viewport.right,
+        .top = viewport.top,
+        .bottom = viewport.bottom,
+    };
+    
+    for (nodes) |child| {
+        const parent = child.*.parent orelse continue;
+        const from = visibleNodeBounds(viewport, parent, movingNode, cursor) orelse continue;
+        const to = visibleNodeBounds(viewport, child, movingNode, cursor) orelse continue; 
+        
+        if (cells.len == 0) {
+            try scratch.resize(allocator, cols * rows);
+            cells = scratch.*.items;
+            @memset(cells, 0);
+        }
+        rasterizeEdge(cells, cols, from, to);
+        inkBounds.left = @min(inkBounds.left, from.left, to.left);
+        inkBounds.right = @max(inkBounds.right, from.left, to.left);
+        inkBounds.top = @min(inkBounds.top, from.top, to.top);
+        inkBounds.bottom = @max(inkBounds.bottom, from.bottom, to.bottom);
+    }
+    if (cells.len == 0) return;
+    
+    // 自然覆盖从中心点到节点框的距离
+    // Boxes cover all edge dots, including the spaces around their titles
+    for (nodes) |node| {
+        const bounds = visibleNodeBounds(viewport, node, movingNode, cursor) orelse continue;
+        const left: usize = @intCast(bounds.left - 1);
+        const right: usize = @intCast(bounds.right);
+        const top: usize = @intCast(bounds.top - 1);
+        const bottom: usize = @intCast(bounds.bottom);
+        for (top..bottom) |row| {
+            const start = row * cols;
+            @memset(cells[start + left .. start + right], 0);
+        }
+    }
+    const left: usize = @intCast(inkBounds.left - 1);
+    const right: usize = @intCast(inkBounds.right);
+    const top: usize = @intCast(inkBounds.top - 1);
+    const bottom: usize = @intCast(inkBounds.bottom);
+    for (top..bottom) |row| {
+        const start = row * cols;
+        var inRun = false;
+        for (cells[start + left .. start + right], left..) |mask, col| {
+            if (mask == 0) {
+                inRun = false;
+                continue;
+            }
+            if (!inRun) {
+                try writer.print("\x1b[{d};{d}H", .{row + 1, col + 1});
+                inRun = true;
+            }
+            var utf8: [4]u8 = undefined;
+            const len = std.unicode.utf8Encode(0x2800 + @as(u21, mask), &utf8) catch unreachable;
+            try writer.writeAll(utf8[0..len]);
+        }
+    }
+}
+
+fn visibleNodeBounds(viewport: Viewport, node: *const Node, movingNode: ?*const Node, cursor: Position) ?Viewport {
+    var box = graph.getBoundingBox(node);
+    if (node == movingNode) box.center = cursor;
+    return visibleBoxBounds(viewport, box);
+}
+
+fn visibleBoxBounds(viewport: Viewport, box: graph.BoundingBox) ?Viewport {
+    const pos = transform(viewport, box.center);
+    const left = pos.x - @divTrunc(box.width, 2);
+    const right = pos.x + @divTrunc(box.width, 2);
+    const top = pos.y - @divTrunc(box.height, 2);
+    const bottom = pos.y + @divTrunc(box.height, 2);
+
+    if (left < viewport.left or top < viewport.top or right > viewport.right or bottom > viewport.bottom) return null;
+    return .{
+        .left = left,
+        .right = right,
+        .top = top,
+        .bottom = bottom,
+    };
+}
+
+fn rasterizeEdge(cells: []u8, cols: usize, from: Viewport, to: Viewport) void {
+    const dotBits = [4][2]u8{
+        .{0x01, 0x08},
+        .{0x02, 0x10},
+        .{0x04, 0x20},
+        .{0x40, 0x80},
+    };
+    
+    // 把从 1 开始编号的终端行列，换成从 0 开始编号的盲文点阵坐标
+    // Convert 1-based box centers to 0-based positions on the 2-by-4 dot grid
+    var x = (@divTrunc(from.left + from.right, 2) - 1) * 2 + 1;
+    var y = (@divTrunc(from.top + from.bottom, 2) - 1) * 4 + 2;    
+    const endX = (@divTrunc(to.left + to.right, 2) - 1) * 2 + 1;
+    const endY = (@divTrunc(to.top + to.bottom, 2) - 1) * 4 + 2;    
+    const dx: i32 = @intCast(@abs(endX - x));
+    const dy: i32 = -@as(i32, @intCast(@abs(endY - y)));
+    const stepX: i32 = if (x < endX) 1 else -1;
+    const stepY: i32 = if (y < endY) 1 else -1; 
+    var err = dx + dy;
+    
+    while (true) {
+        const dotX: usize = @intCast(x);
+        const dotY: usize = @intCast(y);
+        cells[dotY / 4 * cols + dotX / 2] |= dotBits[dotY % 4][dotX % 2];
+        if (x == endX and y == endY) break;
+        
+        const doubled = 2 * err;
+        if (doubled >= dy) {
+            err += dy;
+            x += stepX;
+        }
+        if (doubled <= dx) {
+            err += dx;
+            y += stepY;
+        }
+    }
 }
 
 pub fn moveCursor(ws: std.posix.winsize, writer: *std.Io.Writer, currentMode: Mode, cursor: Position, textCursor: usize, description: []const u8) !void {

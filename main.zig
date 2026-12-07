@@ -71,8 +71,7 @@ fn processKeyPress(
             const content: []const u8 = if (activeNode.*) |node|
                 node.description.items
             else
-                "";
-        
+                "";        
             switch (key) {
                 'i' => {
                     if (currentMode.* == .normal)
@@ -100,7 +99,6 @@ fn processKeyPress(
                     };
                     editMessage.* = "Parent linked";            
                 },
-        
                 '\x1b' => {
                     mode.changeMode(
                         currentMode,
@@ -110,7 +108,6 @@ fn processKeyPress(
                             .graph,
                     );
                 },
-        
                 'j', 'k' => {
                     textCursor.* = try text.moveVertical(
                         content,
@@ -118,18 +115,14 @@ fn processKeyPress(
                         key == 'j',
                     );
                 },
-        
                 'h' => {
                     if (currentMode.* != .normal)
                         return false;
-        
                     const bounds = text.getLineBounds(
                         content, textCursor.*,
                     );
-        
                     if (textCursor.* > bounds.start) {
                         textCursor.* -= 1;
-        
                         while (textCursor.* > bounds.start and
                             (content[textCursor.*] & 0xc0) == 0x80)
                         {
@@ -137,18 +130,14 @@ fn processKeyPress(
                         }
                     }
                 },
-        
                 'l' => {
                     if (currentMode.* != .normal)
                         return false;
-        
                     const bounds = text.getLineBounds(
                         content, textCursor.*,
                     );
-        
                     if (textCursor.* < bounds.end) {
                         textCursor.* += 1;
-        
                         while (textCursor.* < bounds.end and
                             (content[textCursor.*] & 0xc0) == 0x80)
                         {
@@ -156,7 +145,6 @@ fn processKeyPress(
                         }
                     }
                 },
-        
                 else => {},
             }
         },
@@ -206,11 +194,11 @@ pub fn main(init: std.process.Init) !void {
     defer std.posix.tcsetattr(fd, .NOW, original) catch {};
 
     const io = init.io;
-    var buffer_reader: [64]u8 = undefined;
-    var reader = std.Io.File.stdin().reader(io, &buffer_reader);
+    var bufferReader: [64]u8 = undefined;
+    var reader = std.Io.File.stdin().reader(io, &bufferReader);
     
-    var buffer_writer: [1024]u8 = undefined;
-    var writer = std.Io.File.stdout().writerStreaming(io, &buffer_writer);
+    var bufferWriter: [1024]u8 = undefined;
+    var writer = std.Io.File.stdout().writerStreaming(io, &bufferWriter);
     
     const allocator = init.gpa;
     var nodes: std.ArrayList(*Node) = .empty;
@@ -224,12 +212,14 @@ pub fn main(init: std.process.Init) !void {
     var activeNode: ?*Node = null;
     var pendingMove: ?*Node = null;
     var currentMode: Mode = .graph; 
-            
     var cursor: graph.Position = .{ .x = 0, .y = 0 };
     var textCursor: usize = 0;
     var editMessage: []const u8 = "";
     var utf8Input: input.Utf8Input = .{};
-               
+    
+    var edgeCells: std.ArrayList(u8) = .empty;
+    defer edgeCells.deinit(allocator);
+    
     try renderer.initScreen(io);
     defer renderer.deinitScreen(io) catch {};
 
@@ -249,6 +239,10 @@ pub fn main(init: std.process.Init) !void {
         if (dirty or resized) {
             try renderer.clearScreen(&writer.interface);
             const movingNode = if (currentMode == .graph) pendingMove else null;
+            
+            if (currentMode == .graph) {
+                try renderer.drawEdges(ws, &writer.interface, nodes.items, movingNode, cursor, allocator, &edgeCells);
+            }
 
             for (nodes.items) |node| {
                 if (node == movingNode) continue;
