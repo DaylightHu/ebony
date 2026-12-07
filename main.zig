@@ -233,6 +233,15 @@ pub fn main(init: std.process.Init) !void {
     try renderer.initScreen(io);
     defer renderer.deinitScreen(io) catch {};
 
+    const kittyGraphics = std.mem.eql(u8, init.environ_map.get("TERM") orelse "", "xterm-kitty");
+    var edges: renderer.EdgeLayer = .{ .compressed = .init(allocator) };
+    defer {
+        edges.remove(&writer.interface) catch {};
+        writer.flush() catch {};
+        edges.deinit();
+    }
+    var edgesDirty = true;
+
     var dirty = true;
     
     var previousWs: ?std.posix.winsize = null;
@@ -243,11 +252,19 @@ pub fn main(init: std.process.Init) !void {
             previous.row != ws.row or previous.col != ws.col
         else
             true;
+        const pixelsResized = if (previousWs) |previous|
+            previous.xpixel != ws.xpixel or previous.ypixel != ws.ypixel
+        else
+            true;
         if (resized and currentMode == .graph) {
             cursor = renderer.clampGraphCursor(ws, cursor);
         }
-        if (dirty or resized) {
-            try renderer.clearScreen(&writer.interface);
+        if (dirty or resized or (kittyGraphics and pixelsResized)) {
+            if (edges.visible) {
+                try renderer.clearText(&writer.interface);
+            } else {
+                try renderer.clearScreen(&writer.interface);
+            }
             const movingNode = if (currentMode == .graph) pendingMove else null;
 
             for (nodes.items) |node| {
@@ -266,6 +283,10 @@ pub fn main(init: std.process.Init) !void {
                     try renderer.drawEditMessage(ws, &writer.interface, editMessage);
                 }
             }
+            if (kittyGraphics and (edgesDirty or resized or pixelsResized)) {
+                try edges.draw(ws, &writer.interface, nodes.items, currentMode, movingNode, cursor);
+                edgesDirty = false;
+            }
             try renderer.moveCursor(ws, &writer.interface, currentMode, cursor, textCursor, description);
             
             try writer.flush();
@@ -280,6 +301,8 @@ pub fn main(init: std.process.Init) !void {
             const previousMode = currentMode;
             const previousPendingMove = pendingMove;
             const previousNodeCount = nodes.items.len;
+            const previousParent = if (activeNode) |node| node.parent else null;
+            const previousBoxWidth = if (activeNode) |node| node.boxWidth else 0;
             const previousEditMessage = editMessage;
             editMessage = "";
             
@@ -289,7 +312,13 @@ pub fn main(init: std.process.Init) !void {
                 const style: u8 = if (currentMode == .insert) 6 else 2;
                 try renderer.setCursorStyle(io, style);
             }
-            dirty = nodes.items.len != previousNodeCount or
+            edgesDirty = nodes.items.len != previousNodeCount or
+                (currentMode == .graph) != (previousMode == .graph) or
+                pendingMove != previousPendingMove or
+                (pendingMove != null and !std.meta.eql(cursor, previousCursor)) or
+                (if (activeNode) |node| node.parent else null) != previousParent or
+                (if (activeNode) |node| node.boxWidth else 0) != previousBoxWidth;
+            dirty = edgesDirty or
                 !std.meta.eql(cursor, previousCursor) or
                 textCursor != previousTextCursor or 
                 currentMode != previousMode or

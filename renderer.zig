@@ -1,5 +1,6 @@
 const std = @import("std");
 const graph = @import("graph.zig");
+const graphics = @import("graphics.zig");
 const mode = @import("mode.zig");
 const text = @import("text.zig");
 
@@ -21,17 +22,13 @@ pub fn getScreenSize(io: std.Io) !std.posix.winsize {
     return ws;
 }
 
-fn transform(viewport: Viewport, pos: Position) Position {
-    var tpos = pos;   
+fn transform(viewport: Viewport, pos: Position) struct { x: i32, y: i32 } {
     const width = viewport.right - viewport.left + 1;
     const height = viewport.bottom - viewport.top + 1;
-    
-    const cx: i16 = @intCast(viewport.left + @divTrunc(width, 2));
-    const cy: i16 = @intCast(viewport.top + @divTrunc(height, 2)); 
-       
-    tpos.x += cx;
-    tpos.y = cy - tpos.y;
-    return tpos;
+    return .{
+        .x = viewport.left + @divTrunc(width, 2) + pos.x,
+        .y = viewport.top + @divTrunc(height, 2) - pos.y,
+    };
 }
 
 pub fn initScreen(io: std.Io) !void {
@@ -50,6 +47,11 @@ pub fn deinitScreen(io: std.Io) !void {
 
 pub fn clearScreen(writer: *std.Io.Writer) !void {
     try writer.print("\x1b[2J\x1b[H", .{});
+}
+
+pub fn clearText(writer: *std.Io.Writer) !void {
+    // ED 0 from home clears the text while keeping Kitty image placements.
+    try writer.writeAll("\x1b[H\x1b[J");
 }
 
 pub const Viewport = struct {
@@ -142,6 +144,111 @@ pub fn drawMovePreview(ws: std.posix.winsize, writer: *std.Io.Writer, node: *con
     try drawBox(getViewport(ws, .graph), writer, box, node, heavyBorder, true);
 }
 
+fn visibleBox(viewport: Viewport, box: graph.BoundingBox) ?Viewport {
+    const pos = transform(viewport, box.center);
+    const halfWidth = @divTrunc(box.width, 2);
+    const halfHeight = @divTrunc(box.height, 2);
+    const bounds: Viewport = .{
+        .left = pos.x - halfWidth,
+        .right = pos.x + halfWidth,
+        .top = pos.y - halfHeight,
+        .bottom = pos.y + halfHeight,
+    };
+    if (bounds.left < viewport.left or bounds.right > viewport.right or
+        bounds.top < viewport.top or bounds.bottom > viewport.bottom) return null;
+    return bounds;
+}
+
+const CellSize = struct { width: i32, height: i32 };
+
+fn screenBox(viewport: Viewport, node: *const Node, movingNode: ?*const Node, cursor: Position) ?Viewport {
+    var box = graph.getBoundingBox(node);
+    if (node == movingNode) box.center = cursor;
+    return visibleBox(viewport, box);
+}
+
+fn boxInPixels(box: Viewport, origin: Viewport, cell: CellSize) graphics.PixelBox {
+    const halfWidth = @as(f32, @floatFromInt(cell.width)) / 2;
+    const halfHeight = @as(f32, @floatFromInt(cell.height)) / 2;
+    return .{
+        .left = @as(f32, @floatFromInt((box.left - origin.left) * cell.width)) + halfWidth,
+        .right = @as(f32, @floatFromInt((box.right - origin.left) * cell.width)) + halfWidth,
+        .top = @as(f32, @floatFromInt((box.top - origin.top) * cell.height)) + halfHeight,
+        .bottom = @as(f32, @floatFromInt((box.bottom - origin.top) * cell.height)) + halfHeight,
+    };
+}
+
+pub const EdgeLayer = struct {
+    pixels: std.ArrayList(graphics.Pixel) = .empty,
+    compressed: std.Io.Writer.Allocating,
+    visible: bool = false,
+
+    pub fn deinit(layer: *EdgeLayer) void {
+        layer.pixels.deinit(layer.compressed.allocator);
+        layer.compressed.deinit();
+    }
+
+    pub fn remove(layer: *EdgeLayer, writer: *std.Io.Writer) !void {
+        if (!layer.visible) return;
+        try graphics.remove(writer);
+        layer.visible = false;
+    }
+
+    pub fn draw(
+        layer: *EdgeLayer,
+        ws: std.posix.winsize,
+        writer: *std.Io.Writer,
+        nodes: []const *Node,
+        currentMode: Mode,
+        movingNode: ?*const Node,
+        cursor: Position,
+    ) !void {
+        if (ws.col == 0 or ws.row == 0) return layer.remove(writer);
+        const cell: CellSize = .{ .width = ws.xpixel / ws.col, .height = ws.ypixel / ws.row };
+        if (cell.width == 0 or cell.height == 0) return layer.remove(writer);
+
+        const viewport = getViewport(ws, currentMode);
+        // Crop the upload to the cell rectangle containing the visible endpoints.
+        var area: Viewport = .{ .left = viewport.right + 1, .right = 0, .top = viewport.bottom + 1, .bottom = 0 };
+        for (nodes) |child| {
+            const parent = child.parent orelse continue;
+            const a = screenBox(viewport, parent, movingNode, cursor) orelse continue;
+            const b = screenBox(viewport, child, movingNode, cursor) orelse continue;
+            area.left = @min(area.left, a.left, b.left);
+            area.right = @max(area.right, a.right, b.right);
+            area.top = @min(area.top, a.top, b.top);
+            area.bottom = @max(area.bottom, a.bottom, b.bottom);
+        }
+        if (area.right == 0) return layer.remove(writer);
+
+        const width: usize = @intCast((area.right - area.left + 1) * cell.width);
+        const height: usize = @intCast((area.bottom - area.top + 1) * cell.height);
+        const byteLimit = 64 * 1024 * 1024;
+        if (width > byteLimit / @sizeOf(graphics.Pixel) / height) return layer.remove(writer);
+
+        try layer.pixels.resize(layer.compressed.allocator, width * height);
+        @memset(layer.pixels.items, .{ 0, 0, 0, 0 });
+        const image: graphics.Bitmap = .{ .pixels = layer.pixels.items, .width = width, .height = height };
+        for (nodes) |child| {
+            const parent = child.parent orelse continue;
+            const a = screenBox(viewport, parent, movingNode, cursor) orelse continue;
+            const b = screenBox(viewport, child, movingNode, cursor) orelse continue;
+            const from = boxInPixels(a, area, cell);
+            const to = boxInPixels(b, area, cell);
+            image.drawLine(from.anchorToward(to.center()), to.anchorToward(from.center()));
+        }
+        // The node interiors are transparent text cells. Cut them out of the image.
+        for (nodes) |node| {
+            const box = screenBox(viewport, node, movingNode, cursor) orelse continue;
+            image.clearBox(boxInPixels(box, area, cell));
+        }
+
+        try graphics.upload(writer, &layer.compressed, std.mem.sliceAsBytes(image.pixels), width, height);
+        try graphics.place(writer, area.top, area.left);
+        layer.visible = true;
+    }
+};
+
 fn drawBox(
     viewport: Viewport,
     writer: *std.Io.Writer,
@@ -150,14 +257,11 @@ fn drawBox(
     border: Border,
     comptime is_preview: bool,
 ) !void {
-    const pos = transform(viewport, box.center);
-
-    const left = pos.x - @divTrunc(box.width, 2);
-    const right = pos.x + @divTrunc(box.width, 2);
-    const top = pos.y - @divTrunc(box.height, 2);
-    const bottom = pos.y + @divTrunc(box.height, 2);
-
-    if (left < viewport.left or top < viewport.top or right > viewport.right or bottom > viewport.bottom) return;
+    const bounds = visibleBox(viewport, box) orelse return;
+    const left = bounds.left;
+    const right = bounds.right;
+    const top = bounds.top;
+    const bottom = bounds.bottom;
 
     const inner_width: usize = @intCast(box.width - 2);
     const inner_height: usize = @intCast(box.height - 2);
@@ -256,7 +360,7 @@ pub fn moveCursor(ws: std.posix.winsize, writer: *std.Io.Writer, currentMode: Mo
     switch (currentMode) {
         .graph => {
             const viewport = getViewport(ws, currentMode);
-            const pos: Position = transform(viewport, cursor);
+            const pos = transform(viewport, cursor);
             try writer.print("\x1b[{d};{d}H", .{ pos.y, pos.x });
         },
         .normal, .insert => {
