@@ -213,9 +213,19 @@ pub fn main(init: std.process.Init) !void {
     
     var buffer_writer: [1024]u8 = undefined;
     var writer = std.Io.File.stdout().writerStreaming(io, &buffer_writer);
-    
+
     const allocator = init.gpa;
-    var nodes: std.ArrayList(*Node) = .empty;
+    
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len != 2) {
+        std.debug.print("Usage: ebony <file>\n", .{});
+        return;
+    }
+    
+    const path = args[1];
+    const loaded = try storage.loadFile(io, allocator, path);
+    var nodes = loaded.nodes; 
+       
     defer {
         for (nodes.items) |node| {
             graph.destroyNode(node, allocator);
@@ -226,7 +236,7 @@ pub fn main(init: std.process.Init) !void {
     var activeNode: ?*Node = null;
     var pendingMove: ?*Node = null;
     var currentMode: Mode = .graph; 
-    var nextId: u64 = 1;        
+    var nextId: u64 = loaded.nextId;        
     var cursor: graph.Position = .{ .x = 0, .y = 0 };
     var textCursor: usize = 0;
     var editMessage: []const u8 = "";
@@ -264,10 +274,11 @@ pub fn main(init: std.process.Init) !void {
             const description = if (activeNode) |node| node.description.items else "";
             if (currentMode == .normal or currentMode == .insert) {
                 try renderer.drawEditPane(ws, &writer.interface, description, currentMode);
-                if (editMessage.len != 0) {
-                    try renderer.drawEditMessage(ws, &writer.interface, editMessage);
-                }
             }
+            if (editMessage.len != 0) {
+                try renderer.drawEditMessage(ws, &writer.interface, editMessage);
+            }
+            
             try renderer.moveCursor(ws, &writer.interface, currentMode, cursor, textCursor, description);
             
             try writer.flush();
@@ -284,13 +295,21 @@ pub fn main(init: std.process.Init) !void {
             const previousNodeCount = nodes.items.len;
             const previousEditMessage = editMessage;
             editMessage = "";
-            
-            if (try processKeyPress(keyBytes, &nodes, &activeNode, &pendingMove, &currentMode, allocator, &cursor, &textCursor, &nextId, &editMessage)) break;
+
+            if (currentMode == .graph and keyBytes[0] == 's') {
+                editMessage = "Saved";
+                storage.saveFile(io, path, nodes.items, nextId) catch |err| {
+                    editMessage = @errorName(err);
+                };
+            } else {
+                if (try processKeyPress(keyBytes, &nodes, &activeNode, &pendingMove, &currentMode, allocator, &cursor, &textCursor, &nextId, &editMessage)) break;
+            }            
             if (currentMode == .graph) cursor = renderer.clampGraphCursor(ws, cursor);
             if ((currentMode != previousMode) and (previousMode == .insert or currentMode == .insert)) {
                 const style: u8 = if (currentMode == .insert) 6 else 2;
                 try renderer.setCursorStyle(io, style);
             }
+            
             dirty = nodes.items.len != previousNodeCount or
                 !std.meta.eql(cursor, previousCursor) or
                 textCursor != previousTextCursor or 
