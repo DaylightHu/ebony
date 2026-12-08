@@ -1,5 +1,6 @@
 const std = @import("std");
 const graph = @import("graph.zig");
+const graphics = @import("graphics.zig");
 const mode = @import("mode.zig");
 const text = @import("text.zig");
 
@@ -21,17 +22,14 @@ pub fn getScreenSize(io: std.Io) !std.posix.winsize {
     return ws;
 }
 
-fn transform(viewport: Viewport, pos: Position) Position {
-    var tpos = pos;   
+fn transform(viewport: Viewport, pos: Position) struct { x: i32, y: i32 } {
     const width = viewport.right - viewport.left + 1;
     const height = viewport.bottom - viewport.top + 1;
-    
-    const cx: i16 = @intCast(viewport.left + @divTrunc(width, 2));
-    const cy: i16 = @intCast(viewport.top + @divTrunc(height, 2)); 
-       
-    tpos.x += cx;
-    tpos.y = cy - tpos.y;
-    return tpos;
+
+    return .{
+        .x = viewport.left + @divTrunc(width, 2) + pos.x,
+        .y = viewport.top + @divTrunc(height, 2) - pos.y,
+    };
 }
 
 pub fn initScreen(io: std.Io) !void {
@@ -87,8 +85,8 @@ pub fn clampGraphCursor(ws: std.posix.winsize, cursor: Position) Position {
     });
     const minX = viewport.left - origin.x;
     const maxX = viewport.right - origin.x;
-    const minY = @as(i32, origin.y) - viewport.bottom;
-    const maxY = @as(i32, origin.y) - viewport.top;
+    const minY = origin.y - viewport.bottom;
+    const maxY = origin.y - viewport.top;
 
     return .{
         .x = @intCast(std.math.clamp(@as(i32, cursor.x), minX, maxX)),
@@ -142,6 +140,82 @@ pub fn drawMovePreview(ws: std.posix.winsize, writer: *std.Io.Writer, node: *con
     try drawBox(getViewport(ws, .graph), writer, box, node, heavyBorder, true);
 }
 
+fn screenBox(viewport: Viewport, box: graph.BoundingBox) ?Viewport {
+    const pos = transform(viewport, box.center);
+    const left = pos.x - @divTrunc(box.width, 2);
+    const right = pos.x + @divTrunc(box.width, 2);
+    const top = pos.y - @divTrunc(box.height, 2);
+    const bottom = pos.y + @divTrunc(box.height, 2);
+
+    if (left < viewport.left or top < viewport.top or right > viewport.right or bottom > viewport.bottom) return null;
+    return .{ .left = left, .right = right, .top = top, .bottom = bottom };
+}
+
+fn nodeBounds(viewport: Viewport, node: *const Node, movingNode: ?*const Node, cursor: Position) ?Viewport {
+    var box = graph.getBoundingBox(node);
+    if (node == movingNode) box.center = cursor;
+    return screenBox(viewport, box);
+}
+
+fn pixelPosition(viewport: Viewport, col: i32, row: i32, cellWidth: i32, cellHeight: i32) graphics.Point {
+    return .{
+        .x = (col - viewport.left) * cellWidth + @divTrunc(cellWidth, 2),
+        .y = (row - viewport.top) * cellHeight + @divTrunc(cellHeight, 2),
+    };
+}
+
+pub fn drawEdges(
+    ws: std.posix.winsize,
+    writer: *std.Io.Writer,
+    nodes: []const *Node,
+    currentMode: Mode,
+    movingNode: ?*const Node,
+    cursor: Position,
+    allocator: std.mem.Allocator,
+) !void {
+    if (ws.col == 0 or ws.row == 0) return;
+    const cellWidth: i32 = ws.xpixel / ws.col;
+    const cellHeight: i32 = ws.ypixel / ws.row;
+    if (cellWidth == 0 or cellHeight == 0) return;
+
+    const viewport = getViewport(ws, currentMode);
+    if (viewport.right < viewport.left) return;
+    const width: usize = @intCast((viewport.right - viewport.left + 1) * cellWidth);
+    const height: usize = @intCast((viewport.bottom - viewport.top + 1) * cellHeight);
+
+    var bitmap: ?graphics.Bitmap = null;
+    defer if (bitmap) |image| allocator.free(image.pixels);
+
+    for (nodes) |node| {
+        const edge = graph.getEdge(node) orelse continue;
+        const parent = nodeBounds(viewport, edge.parent, movingNode, cursor) orelse continue;
+        const child = nodeBounds(viewport, edge.child, movingNode, cursor) orelse continue;
+
+        if (bitmap == null) {
+            const pixels = try allocator.alloc(graphics.Pixel, width * height);
+            @memset(pixels, .{ 0, 0, 0, 0 });
+            bitmap = .{ .pixels = pixels, .width = width, .height = height };
+        }
+
+        const from = pixelPosition(viewport, @divTrunc(parent.left + parent.right, 2),
+            @divTrunc(parent.top + parent.bottom, 2), cellWidth, cellHeight);
+        const to = pixelPosition(viewport, @divTrunc(child.left + child.right, 2),
+            @divTrunc(child.top + child.bottom, 2), cellWidth, cellHeight);
+        bitmap.?.drawLine(from, to);
+    }
+
+    const image = bitmap orelse return;
+    for (nodes) |node| {
+        const box = nodeBounds(viewport, node, movingNode, cursor) orelse continue;
+        const topLeft = pixelPosition(viewport, box.left, box.top, cellWidth, cellHeight);
+        const bottomRight = pixelPosition(viewport, box.right, box.bottom, cellWidth, cellHeight);
+        image.clearBox(topLeft, bottomRight);
+    }
+
+    try writer.print("\x1b[{d};{d}H", .{ viewport.top, viewport.left });
+    try image.draw(writer, allocator);
+}
+
 fn drawBox(
     viewport: Viewport,
     writer: *std.Io.Writer,
@@ -150,14 +224,11 @@ fn drawBox(
     border: Border,
     comptime is_preview: bool,
 ) !void {
-    const pos = transform(viewport, box.center);
-
-    const left = pos.x - @divTrunc(box.width, 2);
-    const right = pos.x + @divTrunc(box.width, 2);
-    const top = pos.y - @divTrunc(box.height, 2);
-    const bottom = pos.y + @divTrunc(box.height, 2);
-
-    if (left < viewport.left or top < viewport.top or right > viewport.right or bottom > viewport.bottom) return;
+    const bounds = screenBox(viewport, box) orelse return;
+    const left = bounds.left;
+    const right = bounds.right;
+    const top = bounds.top;
+    const bottom = bounds.bottom;
 
     const inner_width: usize = @intCast(box.width - 2);
     const inner_height: usize = @intCast(box.height - 2);
@@ -256,7 +327,7 @@ pub fn moveCursor(ws: std.posix.winsize, writer: *std.Io.Writer, currentMode: Mo
     switch (currentMode) {
         .graph => {
             const viewport = getViewport(ws, currentMode);
-            const pos: Position = transform(viewport, cursor);
+            const pos = transform(viewport, cursor);
             try writer.print("\x1b[{d};{d}H", .{ pos.y, pos.x });
         },
         .normal, .insert => {

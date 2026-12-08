@@ -213,6 +213,7 @@ pub fn main(init: std.process.Init) !void {
     var writer = std.Io.File.stdout().writerStreaming(io, &buffer_writer);
     
     const allocator = init.gpa;
+    const kittyEdges = std.mem.eql(u8, init.environ_map.get("TERM") orelse "", "xterm-kitty");
     var nodes: std.ArrayList(*Node) = .empty;
     defer {
         for (nodes.items) |node| {
@@ -240,7 +241,8 @@ pub fn main(init: std.process.Init) !void {
     while (true) {
         const ws = try renderer.getScreenSize(io);
         const resized = if (previousWs) |previous|
-            previous.row != ws.row or previous.col != ws.col
+            previous.row != ws.row or previous.col != ws.col or
+            previous.xpixel != ws.xpixel or previous.ypixel != ws.ypixel
         else
             true;
         if (resized and currentMode == .graph) {
@@ -249,6 +251,9 @@ pub fn main(init: std.process.Init) !void {
         if (dirty or resized) {
             try renderer.clearScreen(&writer.interface);
             const movingNode = if (currentMode == .graph) pendingMove else null;
+            if (kittyEdges) {
+                try renderer.drawEdges(ws, &writer.interface, nodes.items, currentMode, movingNode, cursor, allocator);
+            }
 
             for (nodes.items) |node| {
                 if (node == movingNode) continue;
