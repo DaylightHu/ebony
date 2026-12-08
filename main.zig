@@ -215,6 +215,7 @@ pub fn main(init: std.process.Init) !void {
     var writer = std.Io.File.stdout().writerStreaming(io, &buffer_writer);
 
     const allocator = init.gpa;
+    const kittyEdges = std.mem.eql(u8, init.environ_map.get("TERM") orelse "", "xterm-kitty");
     
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len != 2) {
@@ -224,8 +225,7 @@ pub fn main(init: std.process.Init) !void {
     
     const path = args[1];
     const loaded = try storage.loadFile(io, allocator, path);
-    var nodes = loaded.nodes; 
-       
+    var nodes = loaded.nodes;
     defer {
         for (nodes.items) |node| {
             graph.destroyNode(node, allocator);
@@ -252,7 +252,8 @@ pub fn main(init: std.process.Init) !void {
     while (true) {
         const ws = try renderer.getScreenSize(io);
         const resized = if (previousWs) |previous|
-            previous.row != ws.row or previous.col != ws.col
+            previous.row != ws.row or previous.col != ws.col or
+            previous.xpixel != ws.xpixel or previous.ypixel != ws.ypixel
         else
             true;
         if (resized and currentMode == .graph) {
@@ -261,6 +262,9 @@ pub fn main(init: std.process.Init) !void {
         if (dirty or resized) {
             try renderer.clearScreen(&writer.interface);
             const movingNode = if (currentMode == .graph) pendingMove else null;
+            if (kittyEdges) {
+                try renderer.drawEdges(ws, &writer.interface, nodes.items, currentMode, movingNode, cursor, allocator);
+            }
 
             for (nodes.items) |node| {
                 if (node == movingNode) continue;

@@ -15,8 +15,8 @@ pub const Node = struct {
 };
 
 pub const Edge = struct {
-    parentCenter: Position,
-    childCenter: Position,
+    parent: *const Node,
+    child: *const Node,
 };
 
 pub const BoundingBox = struct {
@@ -28,8 +28,8 @@ pub const BoundingBox = struct {
 pub fn getEdge(child: *const Node) ?Edge {
     const parent = child.parent orelse return null;
     return .{
-        .parentCenter = parent.pos,
-        .childCenter = child.pos,
+        .parent = parent,
+        .child = child,
     };
 }
 
