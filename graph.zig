@@ -7,6 +7,7 @@ pub const Position = struct {
 };
 
 pub const Node = struct {
+    id: u64,
     parent: ?*const Node = null,
     pos: Position,
     description: std.ArrayList(u8) = .empty,
@@ -64,15 +65,19 @@ fn updateTitleBox(nodes: []const *Node, node: *Node) !void {
     node.boxWidth = candidate.width;
 }
 
-pub fn initNode(pos: Position, description: std.ArrayList(u8)) !Node {
+pub fn initNode(pos: Position, description: std.ArrayList(u8), id: u64) !Node {
     return .{
+        .id = id,
         .pos = pos,
         .description = description,
         .boxWidth = try boxWidthForTitle(titleOf(description.items)),
     };
 }
 
-pub fn createNode(nodes: *std.ArrayList(*Node), allocator: std.mem.Allocator, cursor: Position) !void {
+pub fn createNode(nodes: *std.ArrayList(*Node), allocator: std.mem.Allocator, cursor: Position, nextId: *u64) !void {
+    if (nextId.* == std.math.maxInt(u64))
+        return error.NodeIdExhausted;
+
     var description: std.ArrayList(u8) = .empty;
     errdefer description.deinit(allocator);
 
@@ -83,7 +88,8 @@ pub fn createNode(nodes: *std.ArrayList(*Node), allocator: std.mem.Allocator, cu
 
     const node = try allocator.create(Node);
     errdefer allocator.destroy(node);
-    node.* = try initNode(cursor, description);
+
+    node.* = try initNode(cursor, description, nextId.*);
 
     const box = getBoundingBox(node);
     for (nodes.items) |other| {
@@ -93,6 +99,7 @@ pub fn createNode(nodes: *std.ArrayList(*Node), allocator: std.mem.Allocator, cu
     }
 
     try nodes.append(allocator, node);
+    nextId.* += 1;
 }
 
 pub fn moveNode(nodes: []const *Node, node: *Node, destination: Position) !void {

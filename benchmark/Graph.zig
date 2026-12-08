@@ -27,6 +27,7 @@ pub fn run(init: std.process.Init) !void {
             .y = 0,
         },
         title,
+        @intCast(index + 1),
         );
         pointer.* = node;
     }

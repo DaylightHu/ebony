@@ -34,6 +34,7 @@ pub fn run(init: std.process.Init) !void {
         node.* = try graph.initNode(
             .{ .x = col * 14 - 49, .y = row * 4 - 14 },
             description,
+            @intCast(index + 1),
         );
         pointer.* = node;
     }
