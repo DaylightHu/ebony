@@ -4,6 +4,7 @@ const renderer = @import("renderer.zig");
 const mode = @import("mode.zig");
 const input = @import("input.zig");
 const text = @import("text.zig");
+const storage = @import("storage.zig");
 
 const Node = graph.Node;
 const Position = graph.Position;
@@ -18,6 +19,7 @@ fn processKeyPress(
     allocator: std.mem.Allocator, 
     cursor: *Position, 
     textCursor: *usize,
+    nextId: *u64,
     editMessage: *[]const u8,
     ) !bool {
     const key = keyBytes[0];
@@ -29,7 +31,7 @@ fn processKeyPress(
                 'j' => cursor.*.y -= 1,
                 'k' => cursor.*.y += 1,
                 'a' => {
-                    graph.createNode(nodes, allocator, cursor.*) catch |err| {
+                    graph.createNode(nodes, allocator, cursor.*, nextId) catch |err| {
                         if (err == error.NodeOverlap) {} else {
                             return err;
                         }
@@ -224,7 +226,7 @@ pub fn main(init: std.process.Init) !void {
     var activeNode: ?*Node = null;
     var pendingMove: ?*Node = null;
     var currentMode: Mode = .graph; 
-            
+    var nextId: u64 = 1;        
     var cursor: graph.Position = .{ .x = 0, .y = 0 };
     var textCursor: usize = 0;
     var editMessage: []const u8 = "";
@@ -283,7 +285,7 @@ pub fn main(init: std.process.Init) !void {
             const previousEditMessage = editMessage;
             editMessage = "";
             
-            if (try processKeyPress(keyBytes, &nodes, &activeNode, &pendingMove, &currentMode, allocator, &cursor, &textCursor, &editMessage)) break;
+            if (try processKeyPress(keyBytes, &nodes, &activeNode, &pendingMove, &currentMode, allocator, &cursor, &textCursor, &nextId, &editMessage)) break;
             if (currentMode == .graph) cursor = renderer.clampGraphCursor(ws, cursor);
             if ((currentMode != previousMode) and (previousMode == .insert or currentMode == .insert)) {
                 const style: u8 = if (currentMode == .insert) 6 else 2;
