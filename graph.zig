@@ -2,8 +2,8 @@ const std = @import("std");
 const text = @import("text.zig");
 
 pub const Position = struct {
-    x: i16,
-    y: i16,
+    x: i32,
+    y: i32,
 };
 
 pub const Node = struct {
@@ -125,8 +125,8 @@ pub fn getBoundingBox(node: *const Node) BoundingBox {
 }
 
 pub fn inBoundingBox(box: BoundingBox, cursor: Position) bool {
-    const dx = cursor.x - box.center.x;
-    const dy = cursor.y - box.center.y;
+    const dx = @as(i64, cursor.x) - box.center.x;
+    const dy = @as(i64, cursor.y) - box.center.y;
     return @abs(dx) <= @abs(@divTrunc(box.width, 2)) and @abs(dy) <= @abs(@divTrunc(box.height, 2));
 }
 
@@ -158,8 +158,8 @@ fn getNodeIndexAtCursor(nodes: []const *Node, cursor: Position) error{NodeNotFou
 }
 
 fn boxesOverlap(boxa: BoundingBox, boxb: BoundingBox) bool{
-    const dx = boxa.center.x - boxb.center.x;
-    const dy = boxa.center.y - boxb.center.y;
+    const dx = @as(i64, boxa.center.x) - boxb.center.x;
+    const dy = @as(i64, boxa.center.y) - boxb.center.y;
     return @abs(dx) <= @abs(@divTrunc(boxa.width, 2)) + @abs(@divTrunc(boxb.width, 2)) and
         @abs(dy) <= @abs(@divTrunc(boxa.height, 2)) + @abs(@divTrunc(boxb.height, 2));
 }

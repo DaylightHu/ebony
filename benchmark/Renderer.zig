@@ -1,5 +1,6 @@
 const std = @import("std");
 const graph = @import("../graph.zig");
+const Canvas = @import("../canvas.zig").Canvas;
 const Mode = @import("../mode.zig").Mode;
 const renderer = @import("../renderer.zig");
 const Benchmark = @import("Benchmark.zig");
@@ -11,7 +12,7 @@ const Frame = struct {
     buffer: []u8,
     nodes: []const *graph.Node,
     mode: Mode = .graph,
-    cursor: graph.Position = .{ .x = 0, .y = 0 },
+    canvas: Canvas = .{},
     description: []const u8 = "",
     text_cursor: usize = 0,
 };
@@ -43,7 +44,7 @@ pub fn run(init: std.process.Init) !void {
         const frame: Frame = .{
             .buffer = buffer,
             .nodes = pointers[0..count],
-            .cursor = nodes[0].pos,
+            .canvas = .{ .cursor = nodes[0].pos },
         };
         try runFrame(init.io, std.fmt.comptimePrint("renderer/graph_frame/{d}_visible/120x40", .{count}), frame);
     }
@@ -52,7 +53,7 @@ pub fn run(init: std.process.Init) !void {
         .buffer = buffer,
         .nodes = pointers[2..3],
         .mode = .normal,
-        .cursor = nodes[2].pos,
+        .canvas = .{ .cursor = nodes[2].pos },
         .description = description.items,
         .text_cursor = "Node 你好\nEbony 编辑".len,
     };
@@ -68,11 +69,11 @@ fn runFrame(io: std.Io, name: []const u8, frame: Frame) !void {
 fn renderFrame(frame: Frame) ![]const u8 {
     var writer = std.Io.Writer.fixed(frame.buffer);
     try renderer.clearScreen(&writer);
-    try renderer.drawNodes(ws, &writer, frame.nodes, frame.mode, frame.cursor);
+    try renderer.drawNodes(ws, &writer, frame.nodes, frame.mode, frame.canvas);
     if (frame.mode != .graph) {
         try renderer.drawEditPane(ws, &writer, frame.description, frame.mode);
     }
-    try renderer.moveCursor(ws, &writer, frame.mode, frame.cursor, frame.text_cursor, frame.description);
+    try renderer.moveCursor(ws, &writer, frame.mode, frame.canvas, frame.text_cursor, frame.description);
     return writer.buffered();
 }
 

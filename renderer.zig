@@ -4,7 +4,9 @@ const graphics = @import("graphics.zig");
 const mode = @import("mode.zig");
 const text = @import("text.zig");
 
-const Position = graph.Position;
+const canvasModel = @import("canvas.zig");
+const Canvas = canvasModel.Canvas;
+const ScreenPosition = canvasModel.ScreenPosition;
 const Node = graph.Node;
 const Mode = mode.Mode;
 
@@ -20,16 +22,6 @@ pub fn getScreenSize(io: std.Io) !std.posix.winsize {
     if (result.device_io_control < 0)
         return error.GetScreenSizeFailed;
     return ws;
-}
-
-fn transform(viewport: Viewport, pos: Position) struct { x: i32, y: i32 } {
-    const width = viewport.right - viewport.left + 1;
-    const height = viewport.bottom - viewport.top + 1;
-
-    return .{
-        .x = viewport.left + @divTrunc(width, 2) + pos.x,
-        .y = viewport.top + @divTrunc(height, 2) - pos.y,
-    };
 }
 
 pub fn initScreen(io: std.Io) !void {
@@ -51,47 +43,29 @@ pub fn clearScreen(writer: *std.Io.Writer) !void {
 }
 
 pub const Viewport = struct {
-    left: i32,
-    right: i32,
-    top: i32,
-    bottom: i32,
+    left: i64,
+    right: i64,
+    top: i64,
+    bottom: i64,
+
+    fn intersect(self: Viewport, other: Viewport) ?Viewport {
+        const visible: Viewport = .{
+            .left = @max(self.left, other.left),
+            .right = @min(self.right, other.right),
+            .top = @max(self.top, other.top),
+            .bottom = @min(self.bottom, other.bottom),
+        };
+        if (visible.left > visible.right or visible.top > visible.bottom) return null;
+        return visible;
+    }
 };
 
-fn getViewport(ws: std.posix.winsize, currentMode: Mode) Viewport{
-    if (currentMode == .graph) {
-        return .{
-            .left = 1,
-            .right = ws.col,
-            .top = 1,
-            .bottom = ws.row,
-        };
-    } else {
-        return .{
-            .left = 1,
-            .right = ws.col / 2,
-            .top = 1,
-            .bottom = ws.row,
-        };
-    }
+fn graphCols(ws: std.posix.winsize, currentMode: Mode) u16 {
+    return if (currentMode == .graph) ws.col else ws.col / 2;
 }
 
-pub fn clampGraphCursor(ws: std.posix.winsize, cursor: Position) Position {
-    if (ws.col == 0 or ws.row == 0) return cursor;
-    
-    const viewport = getViewport(ws, .graph);
-    const origin = transform(viewport, .{
-        .x = 0,
-        .y = 0,
-    });
-    const minX = viewport.left - origin.x;
-    const maxX = viewport.right - origin.x;
-    const minY = origin.y - viewport.bottom;
-    const maxY = origin.y - viewport.top;
-
-    return .{
-        .x = @intCast(std.math.clamp(@as(i32, cursor.x), minX, maxX)),
-        .y = @intCast(std.math.clamp(@as(i32, cursor.y), minY, maxY)),
-    };
+fn getViewport(ws: std.posix.winsize, currentMode: Mode) Viewport {
+    return .{ .left = 1, .right = graphCols(ws, currentMode), .top = 1, .bottom = ws.row };
 }
 
 const Border = struct {
@@ -122,46 +96,73 @@ const heavyBorder: Border = .{
 const brightRed = "\x1b[91m";
 const defaultForeground = "\x1b[39m";
 
-pub fn drawNodes(ws: std.posix.winsize, writer: *std.Io.Writer, nodes: []const *Node, currentMode: Mode, cursor: Position) !void {
+pub fn drawNodes(ws: std.posix.winsize, writer: *std.Io.Writer, nodes: []const *Node, currentMode: Mode, canvas: Canvas) !void {
     for (nodes) |node| {
-        try drawNode(ws, writer, node, currentMode, cursor);     
+        try drawNode(ws, writer, node, currentMode, canvas);
     }
 }
 
-pub fn drawNode(ws: std.posix.winsize, writer: *std.Io.Writer, node: *const Node, currentMode: Mode, cursor: Position) !void {
+pub fn drawNode(ws: std.posix.winsize, writer: *std.Io.Writer, node: *const Node, currentMode: Mode, canvas: Canvas) !void {
     const box = graph.getBoundingBox(node);
-    const border = if (graph.inBoundingBox(box, cursor)) heavyBorder else lightBorder;
-    try drawBox(getViewport(ws, currentMode), writer, box, node, border, false);
+    const border = if (graph.inBoundingBox(box, canvas.cursor)) heavyBorder else lightBorder;
+    const center = canvas.project(box.center, graphCols(ws, currentMode), ws.row);
+    try drawBox(getViewport(ws, currentMode), writer, screenBox(center, box), node, border, false);
 }
 
-pub fn drawMovePreview(ws: std.posix.winsize, writer: *std.Io.Writer, node: *const Node, cursor: Position) !void {
-    var box = graph.getBoundingBox(node);
-    box.center = cursor;
-    try drawBox(getViewport(ws, .graph), writer, box, node, heavyBorder, true);
+pub fn drawMovePreview(ws: std.posix.winsize, writer: *std.Io.Writer, node: *const Node, canvas: Canvas) !void {
+    const center = canvas.project(canvas.cursor, ws.col, ws.row);
+    try drawBox(getViewport(ws, .graph), writer, screenBox(center, graph.getBoundingBox(node)), node, heavyBorder, true);
 }
 
-fn screenBox(viewport: Viewport, box: graph.BoundingBox) ?Viewport {
-    const pos = transform(viewport, box.center);
-    const left = pos.x - @divTrunc(box.width, 2);
-    const right = pos.x + @divTrunc(box.width, 2);
-    const top = pos.y - @divTrunc(box.height, 2);
-    const bottom = pos.y + @divTrunc(box.height, 2);
-
-    if (left < viewport.left or top < viewport.top or right > viewport.right or bottom > viewport.bottom) return null;
-    return .{ .left = left, .right = right, .top = top, .bottom = bottom };
-}
-
-fn nodeBounds(viewport: Viewport, node: *const Node, movingNode: ?*const Node, cursor: Position) ?Viewport {
-    var box = graph.getBoundingBox(node);
-    if (node == movingNode) box.center = cursor;
-    return screenBox(viewport, box);
-}
-
-fn pixelPosition(viewport: Viewport, col: i32, row: i32, cellWidth: i32, cellHeight: i32) graphics.Point {
+fn screenBox(center: ScreenPosition, box: graph.BoundingBox) Viewport {
+    const halfWidth = @divTrunc(box.width, 2);
+    const halfHeight = @divTrunc(box.height, 2);
     return .{
-        .x = (col - viewport.left) * cellWidth + @divTrunc(cellWidth, 2),
-        .y = (row - viewport.top) * cellHeight + @divTrunc(cellHeight, 2),
+        .left = center.x - halfWidth,
+        .right = center.x + halfWidth,
+        .top = center.y - halfHeight,
+        .bottom = center.y + halfHeight,
     };
+}
+
+fn nodeCenter(canvas: Canvas, cols: u16, rows: u16, node: *const Node, movingNode: ?*const Node) ScreenPosition {
+    return canvas.project(if (node == movingNode) canvas.cursor else node.pos, cols, rows);
+}
+
+fn pixelPosition(cell: ScreenPosition, cellWidth: i32, cellHeight: i32) ScreenPosition {
+    return .{
+        .x = (cell.x - 1) * cellWidth + @divTrunc(cellWidth, 2),
+        .y = (cell.y - 1) * cellHeight + @divTrunc(cellHeight, 2),
+    };
+}
+
+const Line = struct { from: graphics.Point, to: graphics.Point };
+
+fn clipAxis(origin: i64, delta: i64, last: i64, enter: *f64, leave: *f64) bool {
+    if (delta == 0) return origin >= 0 and origin <= last;
+    const scale: f64 = @floatFromInt(delta);
+    const a = @as(f64, @floatFromInt(-origin)) / scale;
+    const b = @as(f64, @floatFromInt(last - origin)) / scale;
+    enter.* = @max(enter.*, @min(a, b));
+    leave.* = @min(leave.*, @max(a, b));
+    return enter.* <= leave.*;
+}
+
+fn linePoint(from: ScreenPosition, delta: ScreenPosition, t: f64) graphics.Point {
+    return .{
+        .x = @intFromFloat(@round(@as(f64, @floatFromInt(from.x)) + t * @as(f64, @floatFromInt(delta.x)))),
+        .y = @intFromFloat(@round(@as(f64, @floatFromInt(from.y)) + t * @as(f64, @floatFromInt(delta.y)))),
+    };
+}
+
+fn clipLine(from: ScreenPosition, to: ScreenPosition, width: i64, height: i64) ?Line {
+    // Find the part of the segment inside the bitmap before rasterizing it.
+    const delta: ScreenPosition = .{ .x = to.x - from.x, .y = to.y - from.y };
+    var enter: f64 = 0;
+    var leave: f64 = 1;
+    if (!clipAxis(from.x, delta.x, width - 1, &enter, &leave)) return null;
+    if (!clipAxis(from.y, delta.y, height - 1, &enter, &leave)) return null;
+    return .{ .from = linePoint(from, delta, enter), .to = linePoint(from, delta, leave) };
 }
 
 pub fn drawEdges(
@@ -170,101 +171,111 @@ pub fn drawEdges(
     nodes: []const *Node,
     currentMode: Mode,
     movingNode: ?*const Node,
-    cursor: Position,
+    canvas: Canvas,
     allocator: std.mem.Allocator,
 ) !void {
-    if (ws.col == 0 or ws.row == 0) return;
+    const cols = graphCols(ws, currentMode);
+    if (cols == 0 or ws.row == 0) return;
     const cellWidth: i32 = ws.xpixel / ws.col;
     const cellHeight: i32 = ws.ypixel / ws.row;
     if (cellWidth == 0 or cellHeight == 0) return;
 
-    const viewport = getViewport(ws, currentMode);
-    if (viewport.right < viewport.left) return;
-    const width: usize = @intCast((viewport.right - viewport.left + 1) * cellWidth);
-    const height: usize = @intCast((viewport.bottom - viewport.top + 1) * cellHeight);
-
+    const width: usize = @intCast(@as(i32, cols) * cellWidth);
+    const height: usize = @intCast(@as(i32, ws.row) * cellHeight);
     var bitmap: ?graphics.Bitmap = null;
     defer if (bitmap) |image| allocator.free(image.pixels);
 
     for (nodes) |node| {
         const edge = graph.getEdge(node) orelse continue;
-        const parent = nodeBounds(viewport, edge.parent, movingNode, cursor) orelse continue;
-        const child = nodeBounds(viewport, edge.child, movingNode, cursor) orelse continue;
+        const from = pixelPosition(nodeCenter(canvas, cols, ws.row, edge.parent, movingNode), cellWidth, cellHeight);
+        const to = pixelPosition(nodeCenter(canvas, cols, ws.row, edge.child, movingNode), cellWidth, cellHeight);
+        const line = clipLine(from, to, @intCast(width), @intCast(height)) orelse continue;
 
         if (bitmap == null) {
             const pixels = try allocator.alloc(graphics.Pixel, width * height);
             @memset(pixels, .{ 0, 0, 0, 0 });
             bitmap = .{ .pixels = pixels, .width = width, .height = height };
         }
-
-        const from = pixelPosition(viewport, @divTrunc(parent.left + parent.right, 2),
-            @divTrunc(parent.top + parent.bottom, 2), cellWidth, cellHeight);
-        const to = pixelPosition(viewport, @divTrunc(child.left + child.right, 2),
-            @divTrunc(child.top + child.bottom, 2), cellWidth, cellHeight);
-        bitmap.?.drawLine(from, to);
+        bitmap.?.drawLine(line.from, line.to);
     }
 
     const image = bitmap orelse return;
+    const viewport = getViewport(ws, currentMode);
     for (nodes) |node| {
-        const box = nodeBounds(viewport, node, movingNode, cursor) orelse continue;
-        const topLeft = pixelPosition(viewport, box.left, box.top, cellWidth, cellHeight);
-        const bottomRight = pixelPosition(viewport, box.right, box.bottom, cellWidth, cellHeight);
-        image.clearBox(topLeft, bottomRight);
+        const bounds = screenBox(nodeCenter(canvas, cols, ws.row, node, movingNode), graph.getBoundingBox(node));
+        _ = viewport.intersect(bounds) orelse continue;
+        const topLeft = pixelPosition(.{ .x = bounds.left, .y = bounds.top }, cellWidth, cellHeight);
+        const bottomRight = pixelPosition(.{ .x = bounds.right, .y = bounds.bottom }, cellWidth, cellHeight);
+        const left = @max(-1, topLeft.x);
+        const top = @max(-1, topLeft.y);
+        const right = @min(@as(i64, @intCast(width)), bottomRight.x);
+        const bottom = @min(@as(i64, @intCast(height)), bottomRight.y);
+        if (left + 1 >= right or top + 1 >= bottom) continue;
+        image.clearBox(.{ .x = @intCast(left), .y = @intCast(top) }, .{ .x = @intCast(right), .y = @intCast(bottom) });
     }
 
-    try writer.print("\x1b[{d};{d}H", .{ viewport.top, viewport.left });
+    try writer.writeAll("\x1b[1;1H");
     try image.draw(writer, allocator);
+}
+
+fn drawHorizontal(writer: *std.Io.Writer, row: i64, visible: Viewport, bounds: Viewport, border: Border, top: bool) !void {
+    try writer.print("\x1b[{d};{d}H", .{ row, visible.left });
+    if (visible.left == bounds.left) try writer.writeAll(if (top) border.top_left else border.bottom_left);
+    const start = @max(visible.left, bounds.left + 1);
+    const end = @min(visible.right, bounds.right - 1);
+    if (start <= end) {
+        try writer.splatBytesAll(border.horizontal, @intCast(end - start + 1));
+    }
+    if (visible.right == bounds.right) try writer.writeAll(if (top) border.top_right else border.bottom_right);
+}
+
+fn drawTitle(writer: *std.Io.Writer, node: *const Node, row: i64, bounds: Viewport, visible: Viewport) !void {
+    const titleCol = bounds.left + 2;
+    const start = @max(visible.left, titleCol);
+    const end = @min(visible.right, bounds.right - 1);
+    if (start > end) return;
+    const title = graph.getTitle(node);
+    if (title.len == 0) return;
+    if (visible.left == bounds.left and visible.right == bounds.right) {
+        try writer.print(" {s}", .{title});
+        return;
+    }
+    const clipped = try text.clipColumns(title, @intCast(start - titleCol), @intCast(end - start + 1));
+    if (clipped.content.len != 0) {
+        try writer.print("\x1b[{d};{d}H{s}", .{ row, start + @as(i64, @intCast(clipped.offset)), clipped.content });
+    }
 }
 
 fn drawBox(
     viewport: Viewport,
     writer: *std.Io.Writer,
-    box: graph.BoundingBox,
+    bounds: Viewport,
     node: *const Node,
     border: Border,
     comptime is_preview: bool,
 ) !void {
-    const bounds = screenBox(viewport, box) orelse return;
-    const left = bounds.left;
-    const right = bounds.right;
-    const top = bounds.top;
-    const bottom = bounds.bottom;
-
-    const inner_width: usize = @intCast(box.width - 2);
-    const inner_height: usize = @intCast(box.height - 2);
-                               
+    const visible = viewport.intersect(bounds) orelse return;
     if (is_preview) try writer.writeAll(brightRed);
-    // 绘制顶框
-    // Draw top border
-    try writer.print("\x1b[{d};{d}H{s}", .{ top, left, border.top_left });
-    for (0..inner_width) |_| {
-        try writer.print("{s}", .{border.horizontal});
-    }
-    try writer.print("{s}", .{border.top_right});
-        
-    // 绘制侧边框
-    // Draw side border
-    for (0..inner_height) |i| {
-        const offset: i16 = @intCast(i);
-        const row = top + 1 + offset;
-        try writer.print("\x1b[{d};{d}H{s}", .{ row, left, border.vertical });
+    if (visible.top == bounds.top) try drawHorizontal(writer, bounds.top, visible, bounds, border, true);
+
+    var row = @max(visible.top, bounds.top + 1);
+    while (row <= @min(visible.bottom, bounds.bottom - 1)) : (row += 1) {
+        if (visible.left == bounds.left) try writer.print("\x1b[{d};{d}H{s}", .{ row, bounds.left, border.vertical });
         if (is_preview) {
             try writer.writeAll(defaultForeground);
-            // Erase the underlying cells before drawing the preview over another box.
-            try writer.print("\x1b[{d}X", .{inner_width});
+            // Erase only the visible interior when the preview overlaps a node.
+            const start = @max(visible.left, bounds.left + 1);
+            const end = @min(visible.right, bounds.right - 1);
+            if (start <= end) try writer.print("\x1b[{d};{d}H\x1b[{d}X", .{ row, start, end - start + 1 });
         }
-        if (i == inner_height / 2) try writer.print(" {s}", .{graph.getTitle(node)});
+        if (row == bounds.top + @divTrunc(bounds.bottom - bounds.top, 2)) {
+            try drawTitle(writer, node, row, bounds, visible);
+        }
         if (is_preview) try writer.writeAll(brightRed);
-        try writer.print("\x1b[{d};{d}H{s}", .{ row, right, border.vertical });
+        if (visible.right == bounds.right) try writer.print("\x1b[{d};{d}H{s}", .{ row, bounds.right, border.vertical });
     }
-        
-    // 绘制底框
-    // Draw bottom border
-    try writer.print("\x1b[{d};{d}H{s}", .{ bottom, left, border.bottom_left });
-    for (0..inner_width) |_| {
-        try writer.print("{s}", .{border.horizontal});
-    }
-    try writer.print("{s}", .{border.bottom_right});
+
+    if (visible.bottom == bounds.bottom) try drawHorizontal(writer, bounds.bottom, visible, bounds, border, false);
     if (is_preview) try writer.writeAll(defaultForeground);
 }
 
@@ -323,11 +334,11 @@ pub fn drawEditMessage(ws: std.posix.winsize, writer: *std.Io.Writer, message: [
     try writer.print("\x1b[{d};{d}H\x1b[K{s}", .{ ws.row, col, visible.content });
 }
 
-pub fn moveCursor(ws: std.posix.winsize, writer: *std.Io.Writer, currentMode: Mode, cursor: Position, textCursor: usize, description: []const u8) !void {
+pub fn moveCursor(ws: std.posix.winsize, writer: *std.Io.Writer, currentMode: Mode, canvas: Canvas, textCursor: usize, description: []const u8) !void {
     switch (currentMode) {
         .graph => {
-            const viewport = getViewport(ws, currentMode);
-            const pos = transform(viewport, cursor);
+            if (ws.col == 0 or ws.row == 0) return;
+            const pos = canvas.project(canvas.cursor, ws.col, ws.row);
             try writer.print("\x1b[{d};{d}H", .{ pos.y, pos.x });
         },
         .normal, .insert => {
