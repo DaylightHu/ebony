@@ -7,7 +7,7 @@ const text = @import("text.zig");
 const storage = @import("storage.zig");
 
 const Node = graph.Node;
-const Position = graph.Position;
+const Canvas = @import("canvas.zig").Canvas;
 const Mode = mode.Mode;
 
 fn processKeyPress(
@@ -17,7 +17,7 @@ fn processKeyPress(
     pendingMove: *?*Node,
     currentMode: *Mode, 
     allocator: std.mem.Allocator, 
-    cursor: *Position, 
+    canvas: *Canvas,
     textCursor: *usize,
     nextId: *u64,
     editMessage: *[]const u8,
@@ -26,36 +26,41 @@ fn processKeyPress(
     switch (currentMode.*) {
         .graph => {
             switch(key) {
-                'h' => cursor.*.x -= 1,
-                'l' => cursor.*.x += 1,
-                'j' => cursor.*.y -= 1,
-                'k' => cursor.*.y += 1,
+                'h' => canvas.move(-1, 0),
+                'l' => canvas.move(1, 0),
+                'j' => canvas.move(0, -1),
+                'k' => canvas.move(0, 1),
+                'H' => canvas.pan(-1, 0),
+                'L' => canvas.pan(1, 0),
+                'J' => canvas.pan(0, -1),
+                'K' => canvas.pan(0, 1),
+                '0' => canvas.* = .{},
                 'a' => {
-                    graph.createNode(nodes, allocator, cursor.*, nextId) catch |err| {
+                    graph.createNode(nodes, allocator, canvas.cursor, nextId) catch |err| {
                         if (err == error.NodeOverlap) {} else {
                             return err;
                         }
                     };
                 },
                 'd' => {
-                    const node = graph.removeNodeAtCursor(nodes, cursor.*) catch return false;
+                    const node = graph.removeNodeAtCursor(nodes, canvas.cursor) catch return false;
                     if (activeNode.* == node) activeNode.* = null;
                     if (pendingMove.* == node) pendingMove.* = null;
                     graph.destroyNode(node, allocator);
                 },
                 'x' => {
-                    pendingMove.* = graph.getNodeAtCursor(nodes, cursor.*) catch return false;
+                    pendingMove.* = graph.getNodeAtCursor(nodes, canvas.cursor) catch return false;
                 },
                 'p' => {
                     const node = pendingMove.* orelse return false;
-                    graph.moveNode(nodes.items, node, cursor.*) catch |err| {
+                    graph.moveNode(nodes.items, node, canvas.cursor) catch |err| {
                         if (err == error.NodeOverlap) return false;
                     };
                     pendingMove.* = null;   
                 },
                 '\x1b' => pendingMove.* = null,
                 '\r', '\n' => {
-                    activeNode.* = graph.getNodeAtCursor(nodes, cursor.*) catch |err| {
+                    activeNode.* = graph.getNodeAtCursor(nodes, canvas.cursor) catch |err| {
                         if (err == error.NodeNotFound) {
                             return false;
                         } else {
@@ -242,7 +247,7 @@ pub fn main(init: std.process.Init) !void {
     var pendingMove: ?*Node = null;
     var currentMode: Mode = .graph; 
     var nextId: u64 = loaded.nextId;        
-    var cursor: graph.Position = .{ .x = 0, .y = 0 };
+    var canvas: Canvas = .{};
     var textCursor: usize = 0;
     var editMessage: []const u8 = "";
     var utf8Input: input.Utf8Input = .{};
@@ -262,22 +267,26 @@ pub fn main(init: std.process.Init) !void {
         else
             true;
         if (resized and currentMode == .graph) {
-            cursor = renderer.clampGraphCursor(ws, cursor);
+            canvas.keepVisible(canvas.cursor, ws.col, ws.row);
         }
         if (dirty or resized) {
             try renderer.clearScreen(&writer.interface);
             const movingNode = if (currentMode == .graph) pendingMove else null;
+            var view = canvas;
+            if (currentMode != .graph) {
+                if (activeNode) |node| view.keepVisible(node.pos, ws.col / 2, ws.row);
+            }
             if (kittyEdges) {
-                try renderer.drawEdges(ws, &writer.interface, nodes.items, currentMode, movingNode, cursor, allocator);
+                try renderer.drawEdges(ws, &writer.interface, nodes.items, currentMode, movingNode, view, allocator);
             }
 
             for (nodes.items) |node| {
                 if (node == movingNode) continue;
-                try renderer.drawNode(ws, &writer.interface, node, currentMode, cursor);
+                try renderer.drawNode(ws, &writer.interface, node, currentMode, view);
             }
 
             if (movingNode) |node| {
-                try renderer.drawMovePreview(ws, &writer.interface, node, cursor);
+                try renderer.drawMovePreview(ws, &writer.interface, node, view);
             }
             
             const description = if (activeNode) |node| node.description.items else "";
@@ -288,7 +297,7 @@ pub fn main(init: std.process.Init) !void {
                 try renderer.drawEditMessage(ws, &writer.interface, editMessage);
             }
             
-            try renderer.moveCursor(ws, &writer.interface, currentMode, cursor, textCursor, description);
+            try renderer.moveCursor(ws, &writer.interface, currentMode, view, textCursor, description);
             
             try writer.flush();
             dirty = false;
@@ -297,7 +306,7 @@ pub fn main(init: std.process.Init) !void {
         if (reader.interface.bufferedLen() > 0 or try input.waitForInput(fd, 100)){
             const byte = try reader.interface.takeByte();
             const keyBytes = utf8Input.push(byte) orelse continue;
-            const previousCursor = cursor;
+            const previousCanvas = canvas;
             const previousTextCursor = textCursor;
             const previousMode = currentMode;
             const previousPendingMove = pendingMove;
@@ -311,16 +320,16 @@ pub fn main(init: std.process.Init) !void {
                     editMessage = @errorName(err);
                 };
             } else {
-                if (try processKeyPress(keyBytes, &nodes, &activeNode, &pendingMove, &currentMode, allocator, &cursor, &textCursor, &nextId, &editMessage)) break;
+                if (try processKeyPress(keyBytes, &nodes, &activeNode, &pendingMove, &currentMode, allocator, &canvas, &textCursor, &nextId, &editMessage)) break;
             }            
-            if (currentMode == .graph) cursor = renderer.clampGraphCursor(ws, cursor);
+            if (currentMode == .graph) canvas.keepVisible(canvas.cursor, ws.col, ws.row);
             if ((currentMode != previousMode) and (previousMode == .insert or currentMode == .insert)) {
                 const style: u8 = if (currentMode == .insert) 6 else 2;
                 try renderer.setCursorStyle(io, style);
             }
             
             dirty = nodes.items.len != previousNodeCount or
-                !std.meta.eql(cursor, previousCursor) or
+                !std.meta.eql(canvas, previousCanvas) or
                 textCursor != previousTextCursor or 
                 currentMode != previousMode or
                 pendingMove != previousPendingMove or

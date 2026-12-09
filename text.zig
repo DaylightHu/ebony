@@ -284,3 +284,28 @@ pub fn truncate(text: []const u8, maxWidth: usize) !Truncated {
         .width = width,
     };
 }
+const ClippedColumns = struct {
+    content: []const u8,
+    offset: usize,
+};
+
+pub fn clipColumns(content: []const u8, skip: usize, count: usize) !ClippedColumns {
+    const view = try std.unicode.Utf8View.init(content);
+    var iter = view.iterator();
+    var col: usize = 0;
+    while (col < skip) {
+        const cp = iter.nextCodepoint() orelse return .{ .content = "", .offset = 0 };
+        col += codepointWidth(cp);
+    }
+
+    const start = iter.i;
+    const offset = col - skip;
+    var end = start;
+    while (iter.nextCodepoint()) |cp| {
+        col += codepointWidth(cp);
+        if (col - skip > count) break;
+        end = iter.i;
+    }
+    // If the left cut lands inside a wide character, leave that cell blank.
+    return .{ .content = content[start..end], .offset = offset };
+}
