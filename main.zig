@@ -197,6 +197,18 @@ fn processKeyPress(
 }
 
 pub fn main(init: std.process.Init) !void {
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len != 2) {
+        std.debug.print("Usage: ebony <file.eb>\n", .{});
+        return;
+    }
+
+    const path = args[1];
+    if (!std.mem.eql(u8, std.Io.Dir.path.extension(path), ".eb")) {
+        std.debug.print("Ebony files must use the .eb extension.\nUsage: ebony <file.eb>\n", .{});
+        std.process.exit(1);
+    }
+
     const fd = std.Io.File.stdin().handle;
     const original = try std.posix.tcgetattr(fd);
     var modified = original;
@@ -217,13 +229,6 @@ pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
     const kittyEdges = std.mem.eql(u8, init.environ_map.get("TERM") orelse "", "xterm-kitty");
     
-    const args = try init.minimal.args.toSlice(init.arena.allocator());
-    if (args.len != 2) {
-        std.debug.print("Usage: ebony <file>\n", .{});
-        return;
-    }
-    
-    const path = args[1];
     const loaded = try storage.loadFile(io, allocator, path);
     var nodes = loaded.nodes;
     defer {
