@@ -32,11 +32,11 @@ pub fn initScreen(io: std.Io) !void {
 pub fn deinitScreen(io: std.Io) !void {
     var buffer: [32]u8 = undefined;
     var writer = std.Io.File.stdout().writerStreaming(io, &buffer);
-    try writer.interface.print("\x1b[?25h\x1b[?1049l", .{});
+    try writer.interface.print("\x1b[0 q\x1b[?25h\x1b[?1049l", .{});
     try writer.flush();
 }
 
-pub fn clearScreen(writer: *std.Io.Writer) !void {
+fn clearScreen(writer: *std.Io.Writer) !void {
     try writer.print("\x1b[2J\x1b[H", .{});
 }
 
@@ -67,49 +67,220 @@ fn getViewport(ws: std.posix.winsize, currentMode: Mode) Viewport {
 }
 
 const Border = struct {
-    top_left: []const u8,
-    top_right: []const u8,
-    bottom_left: []const u8,
-    bottom_right: []const u8,
-    horizontal: []const u8,
-    vertical: []const u8,
+    top_left: u21,
+    top_right: u21,
+    bottom_left: u21,
+    bottom_right: u21,
+    horizontal: u21,
+    vertical: u21,
 };
 
 const lightBorder: Border = .{
-    .top_left = "\u{250C}",
-    .top_right = "\u{2510}",
-    .bottom_left = "\u{2514}",
-    .bottom_right = "\u{2518}",
-    .horizontal = "\u{2500}",
-    .vertical = "\u{2502}",
+    .top_left = 0x250c, .top_right = 0x2510,
+    .bottom_left = 0x2514, .bottom_right = 0x2518,
+    .horizontal = 0x2500, .vertical = 0x2502,
 };
 const heavyBorder: Border = .{
-    .top_left = "\u{250F}",
-    .top_right = "\u{2513}",
-    .bottom_left = "\u{2517}",
-    .bottom_right = "\u{251B}",
-    .horizontal = "\u{2501}",
-    .vertical = "\u{2503}",
+    .top_left = 0x250f, .top_right = 0x2513,
+    .bottom_left = 0x2517, .bottom_right = 0x251b,
+    .horizontal = 0x2501, .vertical = 0x2503,
 };
-const brightRed = "\x1b[91m";
-const defaultForeground = "\x1b[39m";
 
-pub fn drawNodes(ws: std.posix.winsize, writer: *std.Io.Writer, nodes: []const *Node, currentMode: Mode, canvas: Canvas) !void {
-    for (nodes) |node| {
-        try drawNode(ws, writer, node, currentMode, canvas);
+const Foreground = enum(u1) { default, red };
+const CellKind = enum(u2) { single, wide, continuation };
+const Cell = packed struct {
+    glyph: u21 = ' ',
+    kind: CellKind = .single,
+    foreground: Foreground = .default,
+};
+
+const TextFrame = struct {
+    cells: []Cell,
+    cols: u16,
+
+    // Coordinates are 1-based, like CUP and the graph viewport.
+    fn row(self: TextFrame, y: i64) []Cell {
+        const start = @as(usize, @intCast(y - 1)) * self.cols;
+        return self.cells[start..][0..self.cols];
     }
+
+    fn clear(self: TextFrame, y: i64, first: i64, last: i64) void {
+        if (first > last) return;
+        const cells = self.row(y);
+        const start: usize = @intCast(first - 1);
+        const end: usize = @intCast(last - 1);
+        if (cells[start].kind == .continuation) cells[start - 1] = .{};
+        if (cells[end].kind == .wide) cells[end + 1] = .{};
+        @memset(cells[start .. end + 1], .{});
+    }
+
+    fn putGlyph(self: TextFrame, y: i64, x: i64, glyph: u21, width: usize, foreground: Foreground) void {
+        const last = x + @as(i64, @intCast(width)) - 1;
+        if (last > self.cols) return;
+        self.clear(y, x, last);
+        const cells = self.row(y);
+        const index: usize = @intCast(x - 1);
+        cells[index] = .{
+            .glyph = glyph,
+            .kind = if (width == 2) .wide else .single,
+            .foreground = foreground,
+        };
+        if (width == 2) cells[index + 1] = .{ .kind = .continuation };
+    }
+
+    fn putText(self: TextFrame, y: i64, first: i64, content: []const u8) !void {
+        const view = try std.unicode.Utf8View.init(content);
+        var iter = view.iterator();
+        var col = first;
+        while (iter.nextCodepoint()) |glyph| {
+            const width = text.codepointWidth(glyph);
+            // Embedded control characters must not move the physical cursor.
+            const printable = if (glyph < 0x20 or (glyph >= 0x7f and glyph < 0xa0)) ' ' else glyph;
+            self.putGlyph(y, col, printable, width, .default);
+            col += @intCast(width);
+        }
+    }
+};
+
+pub const Frame = struct {
+    nodes: []const *Node,
+    current_mode: Mode = .graph,
+    moving_node: ?*const Node = null,
+    view: Canvas = .{},
+    description: []const u8 = "",
+    text_cursor: usize = 0,
+    message: []const u8 = "",
+    geometry_revision: u64 = 0,
+};
+
+const Cursor = struct {
+    position: ScreenPosition,
+    style: u8,
+};
+
+const EdgeKey = struct {
+    revision: u64,
+    rows: u16,
+    cols: u16,
+    cell_width: u16,
+    cell_height: u16,
+    center_x: i64,
+    center_y: i64,
+    preview: ?struct { id: u64, pos: graph.Position },
+
+    fn fromFrame(ws: std.posix.winsize, frame: Frame) EdgeKey {
+        return .{
+            .revision = frame.geometry_revision,
+            .rows = ws.row,
+            .cols = graphCols(ws, frame.current_mode),
+            .cell_width = if (ws.col != 0) ws.xpixel / ws.col else 0,
+            .cell_height = if (ws.row != 0) ws.ypixel / ws.row else 0,
+            .center_x = frame.view.centerX,
+            .center_y = frame.view.centerY,
+            .preview = if (frame.moving_node) |node| .{ .id = node.id, .pos = frame.view.cursor } else null,
+        };
+    }
+};
+
+const edge_image_id = 0x45424f4e;
+const edge_placement_id = 1;
+const GridSize = struct { rows: u16, cols: u16 };
+
+pub const RenderState = struct {
+    allocator: std.mem.Allocator,
+    kitty_edges: bool,
+    previous: std.ArrayList(Cell) = .empty,
+    next: std.ArrayList(Cell) = .empty,
+    size: ?GridSize = null,
+    cursor: ?Cursor = null,
+    edge_key: ?EdgeKey = null,
+    has_edge_image: bool = false,
+
+    pub fn init(allocator: std.mem.Allocator, kitty_edges: bool) RenderState {
+        return .{ .allocator = allocator, .kitty_edges = kitty_edges };
+    }
+
+    pub fn deinit(self: *RenderState) void {
+        self.previous.deinit(self.allocator);
+        self.next.deinit(self.allocator);
+    }
+
+    pub fn present(self: *RenderState, writer: *std.Io.Writer, ws: std.posix.winsize, frame: Frame) !void {
+        const size: GridSize = .{ .rows = ws.row, .cols = ws.col };
+        const reset = !std.meta.eql(self.size, @as(?GridSize, size));
+        const count = @as(usize, ws.row) * ws.col;
+        try self.next.resize(self.allocator, count);
+        @memset(self.next.items, .{});
+        const next: TextFrame = .{ .cells = self.next.items, .cols = ws.col };
+        if (count != 0) try drawTextFrame(next, ws, frame);
+        const cursor = try frameCursor(ws, frame);
+
+        // If a write fails partway through, the next presentation rebuilds the screen.
+        errdefer self.size = null;
+        if (reset) {
+            try self.previous.resize(self.allocator, count);
+            @memset(self.previous.items, .{});
+            try writer.writeAll("\x1b[39m");
+            try clearScreen(writer);
+        }
+
+        const edge_key: ?EdgeKey = if (self.kitty_edges) EdgeKey.fromFrame(ws, frame) else null;
+        var has_edge_image = self.has_edge_image;
+        var edge_wrote = false;
+        if (edge_key != null and (reset or !std.meta.eql(self.edge_key, edge_key))) {
+            has_edge_image = try drawEdges(ws, writer, frame.nodes, frame.current_mode, frame.moving_node, frame.view, self.allocator);
+            edge_wrote = has_edge_image or self.has_edge_image;
+            if (!has_edge_image and self.has_edge_image) {
+                try writer.print("\x1b_Ga=d,d=I,i={d},q=2\x1b\\", .{edge_image_id});
+            }
+        }
+
+        const text_wrote = try writeTextDiff(writer, self.previous.items, next);
+        if (cursor) |value| {
+            if (reset or self.cursor == null or self.cursor.?.style != value.style) {
+                try writer.print("\x1b[{d} q", .{value.style});
+            }
+            if (reset or text_wrote or edge_wrote or !std.meta.eql(self.cursor, cursor)) {
+                try writePosition(writer, value.position);
+            }
+        }
+        try writer.flush();
+        std.mem.swap(std.ArrayList(Cell), &self.previous, &self.next);
+        self.size = size;
+        self.cursor = cursor;
+        self.edge_key = edge_key;
+        self.has_edge_image = has_edge_image;
+    }
+};
+
+fn writePosition(writer: *std.Io.Writer, position: ScreenPosition) !void {
+    try writer.print("\x1b[{d};{d}H", .{ position.y, position.x });
 }
 
-pub fn drawNode(ws: std.posix.winsize, writer: *std.Io.Writer, node: *const Node, currentMode: Mode, canvas: Canvas) !void {
-    const box = graph.getBoundingBox(node);
-    const border = if (graph.inBoundingBox(box, canvas.cursor)) heavyBorder else lightBorder;
-    const center = canvas.project(box.center, graphCols(ws, currentMode), ws.row);
-    try drawBox(getViewport(ws, currentMode), writer, screenBox(center, box), node, border, false);
-}
+fn writeTextDiff(writer: *std.Io.Writer, previous: []const Cell, next: TextFrame) !bool {
+    var foreground: Foreground = .default;
+    var wrote = false;
+    var next_column: usize = 0;
+    for (previous, next.cells, 0..) |old, cell, index| {
+        const col = index % next.cols + 1;
+        if (col == 1) next_column = 0;
+        if (cell.kind == .continuation or std.meta.eql(old, cell)) continue;
 
-pub fn drawMovePreview(ws: std.posix.winsize, writer: *std.Io.Writer, node: *const Node, canvas: Canvas) !void {
-    const center = canvas.project(canvas.cursor, ws.col, ws.row);
-    try drawBox(getViewport(ws, .graph), writer, screenBox(center, graph.getBoundingBox(node)), node, heavyBorder, true);
+        if (col != next_column) {
+            try writePosition(writer, .{ .x = @intCast(col), .y = @intCast(index / next.cols + 1) });
+        }
+        if (cell.foreground != foreground) {
+            foreground = cell.foreground;
+            try writer.writeAll(if (foreground == .red) "\x1b[91m" else "\x1b[39m");
+        }
+        var bytes: [4]u8 = undefined;
+        const len = try std.unicode.utf8Encode(cell.glyph, &bytes);
+        try writer.writeAll(bytes[0..len]);
+        next_column = col + @as(usize, if (cell.kind == .wide) 2 else 1);
+        wrote = true;
+    }
+    if (foreground != .default) try writer.writeAll("\x1b[39m");
+    return wrote;
 }
 
 fn screenBox(center: ScreenPosition, box: graph.BoundingBox) Viewport {
@@ -163,7 +334,7 @@ fn clipLine(from: ScreenPosition, to: ScreenPosition, width: i64, height: i64) ?
     return .{ .from = linePoint(from, delta, enter), .to = linePoint(from, delta, leave) };
 }
 
-pub fn drawEdges(
+fn drawEdges(
     ws: std.posix.winsize,
     writer: *std.Io.Writer,
     nodes: []const *Node,
@@ -171,12 +342,12 @@ pub fn drawEdges(
     movingNode: ?*const Node,
     canvas: Canvas,
     allocator: std.mem.Allocator,
-) !void {
+) !bool {
     const cols = graphCols(ws, currentMode);
-    if (cols == 0 or ws.row == 0) return;
+    if (cols == 0 or ws.row == 0) return false;
     const cellWidth: i32 = ws.xpixel / ws.col;
     const cellHeight: i32 = ws.ypixel / ws.row;
-    if (cellWidth == 0 or cellHeight == 0) return;
+    if (cellWidth == 0 or cellHeight == 0) return false;
 
     const width: usize = @intCast(@as(i32, cols) * cellWidth);
     const height: usize = @intCast(@as(i32, ws.row) * cellHeight);
@@ -197,7 +368,7 @@ pub fn drawEdges(
         bitmap.?.drawLine(line.from, line.to);
     }
 
-    const image = bitmap orelse return;
+    const image = bitmap orelse return false;
     const viewport = getViewport(ws, currentMode);
     for (nodes) |node| {
         const bounds = screenBox(nodeCenter(canvas, cols, ws.row, node, movingNode), graph.getBoundingBox(node));
@@ -213,159 +384,171 @@ pub fn drawEdges(
     }
 
     try writer.writeAll("\x1b[1;1H");
-    try image.draw(writer, allocator);
+    try image.draw(writer, allocator, edge_image_id, edge_placement_id);
+    return true;
 }
 
-fn drawHorizontal(writer: *std.Io.Writer, row: i64, visible: Viewport, bounds: Viewport, border: Border, top: bool) !void {
-    try writer.print("\x1b[{d};{d}H", .{ row, visible.left });
-    if (visible.left == bounds.left) try writer.writeAll(if (top) border.top_left else border.bottom_left);
+fn drawHorizontal(frame: TextFrame, row: i64, visible: Viewport, bounds: Viewport, border: Border, top: bool, color: Foreground) void {
+    if (visible.left == bounds.left) frame.putGlyph(row, bounds.left, if (top) border.top_left else border.bottom_left, 1, color);
     const start = @max(visible.left, bounds.left + 1);
     const end = @min(visible.right, bounds.right - 1);
-    if (start <= end) {
-        try writer.splatBytesAll(border.horizontal, @intCast(end - start + 1));
-    }
-    if (visible.right == bounds.right) try writer.writeAll(if (top) border.top_right else border.bottom_right);
+    var col = start;
+    while (col <= end) : (col += 1) frame.putGlyph(row, col, border.horizontal, 1, color);
+    if (visible.right == bounds.right) frame.putGlyph(row, bounds.right, if (top) border.top_right else border.bottom_right, 1, color);
 }
 
-fn drawTitle(writer: *std.Io.Writer, node: *const Node, row: i64, bounds: Viewport, visible: Viewport) !void {
+fn drawTitle(frame: TextFrame, node: *const Node, row: i64, bounds: Viewport, visible: Viewport) !void {
     const titleCol = bounds.left + 2;
     const start = @max(visible.left, titleCol);
     const end = @min(visible.right, bounds.right - 1);
     if (start > end) return;
     const title = graph.getTitle(node);
-    if (title.len == 0) return;
-    if (visible.left == bounds.left and visible.right == bounds.right) {
-        try writer.print(" {s}", .{title});
-        return;
-    }
     const clipped = try text.clipColumns(title, @intCast(start - titleCol), @intCast(end - start + 1));
-    if (clipped.content.len != 0) {
-        try writer.print("\x1b[{d};{d}H{s}", .{ row, start + @as(i64, @intCast(clipped.offset)), clipped.content });
-    }
+    try frame.putText(row, start + @as(i64, @intCast(clipped.offset)), clipped.content);
 }
 
 fn drawBox(
     viewport: Viewport,
-    writer: *std.Io.Writer,
+    frame: TextFrame,
     bounds: Viewport,
     node: *const Node,
     border: Border,
-    comptime is_preview: bool,
+    is_preview: bool,
 ) !void {
     const visible = viewport.intersect(bounds) orelse return;
-    if (is_preview) try writer.writeAll(brightRed);
-    if (visible.top == bounds.top) try drawHorizontal(writer, bounds.top, visible, bounds, border, true);
+    const color: Foreground = if (is_preview) .red else .default;
+    if (visible.top == bounds.top) drawHorizontal(frame, bounds.top, visible, bounds, border, true, color);
 
     var row = @max(visible.top, bounds.top + 1);
     while (row <= @min(visible.bottom, bounds.bottom - 1)) : (row += 1) {
-        if (visible.left == bounds.left) try writer.print("\x1b[{d};{d}H{s}", .{ row, bounds.left, border.vertical });
         if (is_preview) {
-            try writer.writeAll(defaultForeground);
-            // Erase only the visible interior when the preview overlaps a node.
-            const start = @max(visible.left, bounds.left + 1);
-            const end = @min(visible.right, bounds.right - 1);
-            if (start <= end) try writer.print("\x1b[{d};{d}H\x1b[{d}X", .{ row, start, end - start + 1 });
+            // The preview covers underlying node text, including wide glyphs crossing its edge.
+            frame.clear(row, @max(visible.left, bounds.left + 1), @min(visible.right, bounds.right - 1));
         }
+        if (visible.left == bounds.left) frame.putGlyph(row, bounds.left, border.vertical, 1, color);
         if (row == bounds.top + @divTrunc(bounds.bottom - bounds.top, 2)) {
-            try drawTitle(writer, node, row, bounds, visible);
+            try drawTitle(frame, node, row, bounds, visible);
         }
-        if (is_preview) try writer.writeAll(brightRed);
-        if (visible.right == bounds.right) try writer.print("\x1b[{d};{d}H{s}", .{ row, bounds.right, border.vertical });
+        if (visible.right == bounds.right) frame.putGlyph(row, bounds.right, border.vertical, 1, color);
     }
-
-    if (visible.bottom == bounds.bottom) try drawHorizontal(writer, bounds.bottom, visible, bounds, border, false);
-    if (is_preview) try writer.writeAll(defaultForeground);
+    if (visible.bottom == bounds.bottom) drawHorizontal(frame, bounds.bottom, visible, bounds, border, false, color);
 }
 
-fn drawDivider(ws: std.posix.winsize, writer: *std.Io.Writer) !void {
-    const col = ws.col / 2 + 1;
-    for (0..ws.row) |i| {
-        const row = i + 1;
-        try writer.print("\x1b[{d};{d}H{s}", .{row, col, heavyBorder.vertical});
+fn drawTextFrame(target: TextFrame, ws: std.posix.winsize, frame: Frame) !void {
+    const viewport = getViewport(ws, frame.current_mode);
+    for (frame.nodes) |node| {
+        if (node == frame.moving_node) continue;
+        const box = graph.getBoundingBox(node);
+        const border = if (graph.inBoundingBox(box, frame.view.cursor)) heavyBorder else lightBorder;
+        const center = frame.view.project(box.center, graphCols(ws, frame.current_mode), ws.row);
+        try drawBox(viewport, target, screenBox(center, box), node, border, false);
+    }
+    if (frame.moving_node) |node| {
+        const center = frame.view.project(frame.view.cursor, ws.col, ws.row);
+        try drawBox(viewport, target, screenBox(center, graph.getBoundingBox(node)), node, heavyBorder, true);
+    }
+
+    const divider_col: i64 = ws.col / 2 + 1;
+    const pane_col = divider_col + 1;
+    if (frame.current_mode != .graph) {
+        for (0..ws.row) |y| target.putGlyph(@intCast(y + 1), divider_col, heavyBorder.vertical, 1, .default);
+        const pane_width = ws.col - divider_col;
+        if (pane_width >= 4) try drawContent(target, ws.row, pane_col, @intCast(pane_width), frame.description);
+        const flag = if (frame.current_mode == .normal) " --NORMAL--" else " --INSERT--";
+        try target.putText(ws.row, pane_col, flag);
+    }
+    if (frame.message.len != 0 and pane_col < ws.col) {
+        const visible = try text.truncate(frame.message, @intCast(ws.col - pane_col));
+        target.clear(ws.row, pane_col, ws.col);
+        try target.putText(ws.row, pane_col, visible.content);
     }
 }
 
-fn drawContent(ws: std.posix.winsize, writer: *std.Io.Writer, description: []const u8) !void {
-    const col: usize = ws.col / 2 + 2;
-    if (@as(usize, ws.col) < col + 3) return;
-    const maxWidth: usize = @as(usize, ws.col) - col + 1;
-    var startRow: usize = 1;
-    
+fn drawContent(frame: TextFrame, rows: u16, col: i64, max_width: usize, description: []const u8) !void {
+    var row: i64 = 1;
     var iter = std.mem.splitScalar(u8, description, '\n');
-    while (true) {
+    while (row < rows) {
         var line = iter.next() orelse break;
         if (line.len == 0) {
-            startRow += 1;
+            row += 1;
             continue;
         }
-        while(line.len > 0) {
-            const chunk = try text.truncate(line, maxWidth);
+        while (row < rows and line.len != 0) {
+            const chunk = try text.truncate(line, max_width);
             if (chunk.content.len == 0) break;
-            try writer.print("\x1b[{d};{d}H{s}", .{startRow, col, chunk.content});
+            try frame.putText(row, col, chunk.content);
             line = line[chunk.content.len..];
-            startRow += 1;
+            row += 1;
         }
     }
 }
 
-fn drawFlag(ws: std.posix.winsize, writer: *std.Io.Writer, currentMode: Mode) !void {
-    const col: usize = ws.col / 2 + 2;
-    const row: usize = ws.row + 1;
-    if (currentMode == .normal){
-        try writer.print("\x1b[{d};{d}H --NORMAL--", .{row, col});
-    }else { 
-        try writer.print("\x1b[{d};{d}H --INSERT--", .{row, col});        
-    }
-}
-
-pub fn drawEditPane(ws: std.posix.winsize, writer: *std.Io.Writer, description: []const u8, currentMode: Mode) !void {
-    try drawDivider(ws, writer); 
-    try drawContent(ws, writer, description);
-    try drawFlag(ws, writer, currentMode);
-}
-
-pub fn drawEditMessage(ws: std.posix.winsize, writer: *std.Io.Writer, message: []const u8) !void {
-    const col: usize = ws.col / 2 + 2;
-    if (ws.row == 0 or ws.col <= col) return;
-
-    const visible = try text.truncate(message, ws.col - col);
-    try writer.print("\x1b[{d};{d}H\x1b[K{s}", .{ ws.row, col, visible.content });
-}
-
-pub fn moveCursor(ws: std.posix.winsize, writer: *std.Io.Writer, currentMode: Mode, canvas: Canvas, textCursor: usize, description: []const u8) !void {
-    switch (currentMode) {
-        .graph => {
-            if (ws.col == 0 or ws.row == 0) return;
-            const pos = canvas.project(canvas.cursor, ws.col, ws.row);
-            try writer.print("\x1b[{d};{d}H", .{ pos.y, pos.x });
+fn frameCursor(ws: std.posix.winsize, frame: Frame) !?Cursor {
+    if (ws.col == 0 or ws.row == 0) return null;
+    const position = switch (frame.current_mode) {
+        .graph => frame.view.project(frame.view.cursor, ws.col, ws.row),
+        .normal, .insert => blk: {
+            const offset = @min(frame.text_cursor, frame.description.len);
+            const bounds = text.getLineBounds(frame.description, offset);
+            const row = std.mem.count(u8, frame.description[0..bounds.start], "\n") + 1;
+            const col = @as(usize, ws.col) / 2 + 2 + try text.displayWidth(frame.description[bounds.start..offset]);
+            break :blk ScreenPosition{ .x = @intCast(col), .y = @intCast(row) };
         },
-        .normal, .insert => {
-            const offset = @min(textCursor, description.len);
-            const bounds = text.getLineBounds(description, offset);
-            
-            var row: usize = 1;
-            
-            for (description[0..bounds.start]) |byte| {
-                if (byte == '\n') {
-                    row += 1;
-                }
-            }
-            
-            // const startCol: usize = @as(usize, ws.col) / 2 + 2;
-            // const prefix = description[bounds.start..offset];
-            // const width = try text.displayWidth(prefix);
-            // const col = startCol + width;     
-            const col: usize = @as(usize, ws.col) / 2 + 2 + 
-                try text.displayWidth(description[bounds.start..offset]);
-            try writer.print("\x1b[{d};{d}H", .{row, col});
+    };
+    return .{
+        .position = .{
+            .x = std.math.clamp(position.x, 1, ws.col),
+            .y = std.math.clamp(position.y, 1, ws.row),
         },
-    }
+        .style = if (frame.current_mode == .insert) 6 else 2,
+    };
 }
 
-pub fn setCursorStyle(io: std.Io, style: u8) !void {
-    var buffer: [8]u8 = undefined;
-    var writer = std.Io.File.stdout().writerStreaming(io, &buffer);
-    
-    try writer.interface.print("\x1b[{d} q", .{style});
-    try writer.flush();
+test "replacing a wide glyph erases its second terminal cell" {
+    const old = [_]Cell{ .{ .glyph = '你', .kind = .wide }, .{ .kind = .continuation } };
+    var cells = [_]Cell{ .{ .glyph = 'a' }, .{} };
+    var buffer: [32]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+
+    try std.testing.expect(try writeTextDiff(&writer, &old, .{ .cells = &cells, .cols = 2 }));
+    try std.testing.expectEqualStrings("\x1b[1;1Ha ", writer.buffered());
+}
+
+test "cursor movement keeps Kitty edges and removing the last edge deletes the image" {
+    const ws: std.posix.winsize = .{ .row = 10, .col = 20, .xpixel = 200, .ypixel = 200 };
+    const allocator = std.testing.allocator;
+    var display = RenderState.init(allocator, true);
+    defer display.deinit();
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    defer output.deinit();
+
+    var parent = try graph.initNode(.{ .x = 0, .y = 3 }, .empty, 1);
+    var child = try graph.initNode(.{ .x = 0, .y = -3 }, .empty, 2);
+    child.parent = &parent;
+    const nodes = [_]*Node{ &parent, &child };
+    var frame: Frame = .{ .nodes = &nodes };
+    try display.present(&output.writer, ws, frame);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "\x1b_Ga=T,") != null);
+
+    output.writer.end = 0;
+    frame.view.move(1, 0);
+    try display.present(&output.writer, ws, frame);
+    try std.testing.expectEqualStrings("\x1b[6;12H", output.written());
+
+    output.writer.end = 0;
+    try display.present(&output.writer, ws, frame);
+    try std.testing.expectEqual(@as(usize, 0), output.written().len);
+
+    output.writer.end = 0;
+    frame.view.pan(1, 0);
+    try display.present(&output.writer, ws, frame);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "\x1b_Ga=T,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "\x1b[2J") == null);
+
+    output.writer.end = 0;
+    child.parent = null;
+    frame.geometry_revision += 1;
+    try display.present(&output.writer, ws, frame);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "\x1b_Ga=d,d=I,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "\x1b_Ga=T,") == null);
 }

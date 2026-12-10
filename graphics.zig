@@ -54,7 +54,7 @@ pub const Bitmap = struct {
         }
     }
 
-    pub fn draw(bitmap: Bitmap, writer: *std.Io.Writer, allocator: std.mem.Allocator) !void {
+    pub fn draw(bitmap: Bitmap, writer: *std.Io.Writer, allocator: std.mem.Allocator, image_id: u32, placement_id: u32) !void {
         var compressed: std.Io.Writer.Allocating = .init(allocator);
         defer compressed.deinit();
         try compressed.ensureUnusedCapacity(16);
@@ -70,7 +70,7 @@ pub const Bitmap = struct {
             const len = @min(bytes.len, 3072);
             const more: u8 = if (len < bytes.len) 1 else 0;
             if (first) {
-                try writer.print("\x1b_Ga=T,f=32,s={d},v={d},o=z,z=-1,C=1,q=2,m={d};", .{ bitmap.width, bitmap.height, more });
+                try writer.print("\x1b_Ga=T,i={d},p={d},f=32,s={d},v={d},o=z,z=-1,C=1,q=2,m={d};", .{ image_id, placement_id, bitmap.width, bitmap.height, more });
                 first = false;
             } else {
                 try writer.print("\x1b_Gm={d},q=2;", .{more});
