@@ -15,8 +15,10 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("main.zig"),
             .target = b.graph.host,
             .optimize = optimize,
+            .link_libc = true,
         })
     });
+    exe.root_module.addCSourceFile(.{ .file = b.path("terminal_size.c") });
     b.installArtifact(exe);
     
     if (emit_bench) {

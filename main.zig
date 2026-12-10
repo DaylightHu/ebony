@@ -260,7 +260,7 @@ pub fn main(init: std.process.Init) !void {
     var previousWs: ?std.posix.winsize = null;
     
     while (true) {
-        const ws = try renderer.getScreenSize(io);
+        const ws = try renderer.getScreenSize();
         const resized = if (previousWs) |previous|
             previous.row != ws.row or previous.col != ws.col or
             previous.xpixel != ws.xpixel or previous.ypixel != ws.ypixel

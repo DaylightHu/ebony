@@ -10,17 +10,15 @@ const ScreenPosition = canvasModel.ScreenPosition;
 const Node = graph.Node;
 const Mode = mode.Mode;
 
-pub fn getScreenSize(io: std.Io) !std.posix.winsize {
+extern "c" fn ebony_get_screen_size(fd: c_int, size: *std.posix.winsize) c_int;
+
+pub fn getScreenSize() !std.posix.winsize {
     var ws: std.posix.winsize = std.mem.zeroes(std.posix.winsize);
-    const result = try io.operate(.{
-        .device_io_control = .{
-            .file = std.Io.File.stdout(),
-            .code = std.posix.T.IOCGWINSZ,
-            .arg = &ws,  
-        },
-    });
-    if (result.device_io_control < 0)
+    const errno = ebony_get_screen_size(std.Io.File.stdout().handle, &ws);
+    if (errno != 0) {
+        std.debug.print("TIOCGWINSZ stdout errno={d}\n", .{errno});
         return error.GetScreenSizeFailed;
+    }
     return ws;
 }
 
