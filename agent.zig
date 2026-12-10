@@ -107,7 +107,7 @@ fn rewriteQuery(
     if (provider_id.len == 0 or model_id.len == 0) return error.ExpectedProviderAndModel;
     const provider = config.providers.map.get(provider_id) orelse return error.MissingProviderConfig;
     const key = provider.api_key;
-    if (key.len == 0 or std.mem.eql(u8, key, "你的key")) return error.MissingApiKey;
+    if (key.len == 0) return error.MissingApiKey;
     for (key) |byte| {
         if (byte < 0x21 or byte > 0x7e) return error.InvalidApiKey;
     }
