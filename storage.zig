@@ -155,18 +155,33 @@ pub fn load(
 }
 
 pub fn saveFile(io: std.Io, path: []const u8, nodes: []const *Node, nextId: u64) !void {
-    var file = try std.Io.Dir.cwd().createFileAtomic(
+    var file = std.Io.Dir.cwd().createFileAtomic(
         io, path, .{ .replace = true },
-    );
+    ) catch |err| {
+        std.log.err("saving \"{f}\": creating temporary file: {s}", .{ std.zig.fmtString(path), @errorName(err) });
+        return err;
+    };
     defer file.deinit(io);
 
     var buffer: [4096]u8 = undefined;
     var writer = file.file.writer(io, &buffer);
 
-    try save(&writer.interface, nodes, nextId);
-    try writer.flush();
-    try file.file.sync(io);
-    try file.replace(io);
+    save(&writer.interface, nodes, nextId) catch |err| {
+        std.log.err("saving \"{f}\": writing data: {s}", .{ std.zig.fmtString(path), @errorName(writer.err orelse err) });
+        return err;
+    };
+    writer.flush() catch |err| {
+        std.log.err("saving \"{f}\": flushing data: {s}", .{ std.zig.fmtString(path), @errorName(writer.err orelse err) });
+        return err;
+    };
+    file.file.sync(io) catch |err| {
+        std.log.err("saving \"{f}\": syncing temporary file: {s}", .{ std.zig.fmtString(path), @errorName(err) });
+        return err;
+    };
+    file.replace(io) catch |err| {
+        std.log.err("saving \"{f}\": replacing destination file: {s}", .{ std.zig.fmtString(path), @errorName(err) });
+        return err;
+    };
 }
 
 pub fn loadFile(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !LoadedGraph {
