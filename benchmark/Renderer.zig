@@ -1,20 +1,16 @@
 const std = @import("std");
 const graph = @import("../graph.zig");
-const Canvas = @import("../canvas.zig").Canvas;
-const Mode = @import("../mode.zig").Mode;
 const renderer = @import("../renderer.zig");
 const Benchmark = @import("Benchmark.zig");
 
 const iterations = 4_000;
-const ws: std.posix.winsize = .{ .row = 40, .col = 120, .xpixel = 0, .ypixel = 0 };
+const ws: std.posix.winsize = .{ .row = 40, .col = 120, .xpixel = 1200, .ypixel = 800 };
 
-const Frame = struct {
+const Frames = struct {
     buffer: []u8,
-    nodes: []const *graph.Node,
-    mode: Mode = .graph,
-    canvas: Canvas = .{},
-    description: []const u8 = "",
-    text_cursor: usize = 0,
+    display: *renderer.RenderState,
+    next: renderer.Frame,
+    alternate: renderer.Frame,
 };
 
 pub fn run(init: std.process.Init) !void {
@@ -41,44 +37,55 @@ pub fn run(init: std.process.Init) !void {
     }
 
     inline for (.{ 1, 16, 64 }) |count| {
-        const frame: Frame = .{
-            .buffer = buffer,
+        const frame: renderer.Frame = .{
             .nodes = pointers[0..count],
-            .canvas = .{ .cursor = nodes[0].pos },
+            .view = .{ .cursor = nodes[0].pos },
         };
-        try runFrame(init.io, std.fmt.comptimePrint("renderer/graph_frame/{d}_visible/120x40", .{count}), frame);
+        var alternate = frame;
+        alternate.view.move(1, 0);
+        try runFrames(init, std.fmt.comptimePrint("renderer/graph_cursor/{d}_nodes/120x40", .{count}), buffer, frame, alternate, false);
     }
 
-    const editor: Frame = .{
-        .buffer = buffer,
+    const editor: renderer.Frame = .{
         .nodes = pointers[2..3],
-        .mode = .normal,
-        .canvas = .{ .cursor = nodes[2].pos },
+        .current_mode = .normal,
+        .view = .{ .cursor = nodes[2].pos },
         .description = description.items,
         .text_cursor = "Node 你好\nEbony 编辑".len,
     };
-    try runFrame(init.io, "renderer/edit_frame/mixed_wrapped/120x40", editor);
+    var editor_alternate = editor;
+    editor_alternate.text_cursor = "Node 你好\nEbony 编辑面".len;
+    try runFrames(init, "renderer/edit_cursor/mixed_wrapped/120x40", buffer, editor, editor_alternate, false);
+
+    nodes[8].parent = &nodes[0];
+    const linked: renderer.Frame = .{
+        .nodes = pointers[0..9],
+        .view = .{ .cursor = nodes[0].pos },
+    };
+    var linked_alternate = linked;
+    linked_alternate.view.move(1, 0);
+    try runFrames(init, "renderer/graph_cursor/one_visible_edge/120x40", buffer, linked, linked_alternate, true);
 }
 
-fn runFrame(io: std.Io, name: []const u8, frame: Frame) !void {
-    const length = (try renderFrame(frame)).len;
-    try Benchmark.run(io, name, iterations, frame, step);
-    std.debug.print("  {d} bytes/frame\n", .{length});
+fn runFrames(init: std.process.Init, name: []const u8, buffer: []u8, first: renderer.Frame, second: renderer.Frame, kitty_edges: bool) !void {
+    var display = renderer.RenderState.init(init.gpa, kitty_edges);
+    defer display.deinit();
+    var frames: Frames = .{ .buffer = buffer, .display = &display, .next = first, .alternate = second };
+    const initial_bytes = (try renderFrame(&frames)).len;
+    const changed_bytes = (try renderFrame(&frames)).len;
+    try Benchmark.run(init.io, name, iterations, &frames, step);
+    std.debug.print("  {d} bytes on first frame, {d} bytes on cursor update\n", .{initial_bytes, changed_bytes});
 }
 
-fn renderFrame(frame: Frame) ![]const u8 {
-    var writer = std.Io.Writer.fixed(frame.buffer);
-    try renderer.clearScreen(&writer);
-    try renderer.drawNodes(ws, &writer, frame.nodes, frame.mode, frame.canvas);
-    if (frame.mode != .graph) {
-        try renderer.drawEditPane(ws, &writer, frame.description, frame.mode);
-    }
-    try renderer.moveCursor(ws, &writer, frame.mode, frame.canvas, frame.text_cursor, frame.description);
+fn renderFrame(frames: *Frames) ![]const u8 {
+    var writer = std.Io.Writer.fixed(frames.buffer);
+    try frames.display.present(&writer, ws, frames.next);
+    std.mem.swap(renderer.Frame, &frames.next, &frames.alternate);
     return writer.buffered();
 }
 
-fn step(frame: Frame) !void {
-    const output = try renderFrame(frame);
+fn step(frames: *Frames) !void {
+    const output = try renderFrame(frames);
     std.mem.doNotOptimizeAway(output.ptr);
     std.mem.doNotOptimizeAway(output.len);
 }

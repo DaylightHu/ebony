@@ -21,6 +21,7 @@ fn processKeyPress(
     textCursor: *usize,
     nextId: *u64,
     editMessage: *[]const u8,
+    geometry: *graph.GeometryRevision,
     ) !bool {
     const key = keyBytes[0];
     switch (currentMode.*) {
@@ -36,14 +37,14 @@ fn processKeyPress(
                 'K' => canvas.pan(0, 1),
                 '0' => canvas.* = .{},
                 'a' => {
-                    graph.createNode(nodes, allocator, canvas.cursor, nextId) catch |err| {
+                    graph.createNode(nodes, allocator, canvas.cursor, nextId, geometry) catch |err| {
                         if (err == error.NodeOverlap) {} else {
                             return err;
                         }
                     };
                 },
                 'd' => {
-                    const node = graph.removeNodeAtCursor(nodes, canvas.cursor) catch return false;
+                    const node = graph.removeNodeAtCursor(nodes, canvas.cursor, geometry) catch return false;
                     if (activeNode.* == node) activeNode.* = null;
                     if (pendingMove.* == node) pendingMove.* = null;
                     graph.destroyNode(node, allocator);
@@ -53,7 +54,7 @@ fn processKeyPress(
                 },
                 'p' => {
                     const node = pendingMove.* orelse return false;
-                    graph.moveNode(nodes.items, node, canvas.cursor) catch |err| {
+                    graph.moveNode(nodes.items, node, canvas.cursor, geometry) catch |err| {
                         if (err == error.NodeOverlap) return false;
                     };
                     pendingMove.* = null;   
@@ -96,7 +97,7 @@ fn processKeyPress(
                         editMessage.* = "Expected -> <title>";
                         return false;
                     }
-                    graph.setParent(nodes.items, child, title) catch |err| {
+                    graph.setParent(nodes.items, child, title, geometry) catch |err| {
                         editMessage.* = switch (err) {
                             error.ParentNotFound => "Parent title not found",
                             error.AmbiguiousParentTitle => "Duplicate parent title: rename a node",
@@ -174,7 +175,7 @@ fn processKeyPress(
                     const node = activeNode.* orelse return false;
                     const bytes: []const u8 = if (key == '\r') "\n" else keyBytes;
                     
-                    graph.insertText(nodes.items, node, allocator, textCursor.*, bytes) catch |err| {
+                    graph.insertText(nodes.items, node, allocator, textCursor.*, bytes, geometry) catch |err| {
                         if (err == error.NodeOverlap or err == error.NodeTooWide) {
                             return false;
                         } else {
@@ -186,7 +187,7 @@ fn processKeyPress(
                 },
                 '\x08', '\x7f' => {
                     const node = activeNode.* orelse return false;
-                    textCursor.* = graph.deleteText(nodes.items, node,textCursor.*) catch |err| {                       
+                    textCursor.* = graph.deleteText(nodes.items, node, textCursor.*, geometry) catch |err| {
                         if (err == error.NodeOverlap or err == error.NodeTooWide) {
                             return false;
                         } else {
@@ -255,85 +256,64 @@ pub fn main(init: std.process.Init) !void {
     try renderer.initScreen(io);
     defer renderer.deinitScreen(io) catch {};
 
-    var dirty = true;
-    
-    var previousWs: ?std.posix.winsize = null;
-    
+    var geometry: graph.GeometryRevision = .{};
+    var display = renderer.RenderState.init(allocator, kittyEdges);
+    defer display.deinit();
+
+    var ws = try renderer.getScreenSize();
     while (true) {
-        const ws = try renderer.getScreenSize();
-        const resized = if (previousWs) |previous|
-            previous.row != ws.row or previous.col != ws.col or
-            previous.xpixel != ws.xpixel or previous.ypixel != ws.ypixel
-        else
-            true;
-        if (resized and currentMode == .graph) {
+        if (currentMode == .graph) {
             canvas.keepVisible(canvas.cursor, ws.col, ws.row);
         }
-        if (dirty or resized) {
-            try renderer.clearScreen(&writer.interface);
-            const movingNode = if (currentMode == .graph) pendingMove else null;
-            var view = canvas;
-            if (currentMode != .graph) {
-                if (activeNode) |node| view.keepVisible(node.pos, ws.col / 2, ws.row);
-            }
-            if (kittyEdges) {
-                try renderer.drawEdges(ws, &writer.interface, nodes.items, currentMode, movingNode, view, allocator);
-            }
-
-            for (nodes.items) |node| {
-                if (node == movingNode) continue;
-                try renderer.drawNode(ws, &writer.interface, node, currentMode, view);
-            }
-
-            if (movingNode) |node| {
-                try renderer.drawMovePreview(ws, &writer.interface, node, view);
-            }
-            
-            const description = if (activeNode) |node| node.description.items else "";
-            if (currentMode == .normal or currentMode == .insert) {
-                try renderer.drawEditPane(ws, &writer.interface, description, currentMode);
-            }
-            if (editMessage.len != 0) {
-                try renderer.drawEditMessage(ws, &writer.interface, editMessage);
-            }
-            
-            try renderer.moveCursor(ws, &writer.interface, currentMode, view, textCursor, description);
-            
-            try writer.flush();
-            dirty = false;
-            previousWs = ws;
+        var view = canvas;
+        if (currentMode != .graph) {
+            if (activeNode) |node| view.keepVisible(node.pos, ws.col / 2, ws.row);
         }
-        if (reader.interface.bufferedLen() > 0 or try input.waitForInput(fd, 100)){
-            const byte = try reader.interface.takeByte();
-            const keyBytes = utf8Input.push(byte) orelse continue;
-            const previousCanvas = canvas;
-            const previousTextCursor = textCursor;
-            const previousMode = currentMode;
-            const previousPendingMove = pendingMove;
-            const previousNodeCount = nodes.items.len;
-            const previousEditMessage = editMessage;
-            editMessage = "";
 
-            if (currentMode == .graph and keyBytes[0] == 's') {
-                editMessage = "Saved";
-                storage.saveFile(io, path, nodes.items, nextId) catch |err| {
-                    editMessage = @errorName(err);
-                };
-            } else {
-                if (try processKeyPress(keyBytes, &nodes, &activeNode, &pendingMove, &currentMode, allocator, &canvas, &textCursor, &nextId, &editMessage)) break;
-            }            
-            if (currentMode == .graph) canvas.keepVisible(canvas.cursor, ws.col, ws.row);
-            if ((currentMode != previousMode) and (previousMode == .insert or currentMode == .insert)) {
-                const style: u8 = if (currentMode == .insert) 6 else 2;
-                try renderer.setCursorStyle(io, style);
+        try display.present(&writer.interface, ws, .{
+            .nodes = nodes.items,
+            .current_mode = currentMode,
+            .moving_node = if (currentMode == .graph) pendingMove else null,
+            .view = view,
+            .description = if (activeNode) |node| node.description.items else "",
+            .text_cursor = textCursor,
+            .message = editMessage,
+            .geometry_revision = geometry.value,
+        });
+
+        const event_key: ?[]const u8 = while (true) {
+            const key_bytes = if (reader.interface.bufferedLen() > 0 or try input.waitForInput(fd, 100))
+                utf8Input.push(try reader.interface.takeByte())
+            else
+                null;
+            const size = try renderer.getScreenSize();
+            if (key_bytes != null or !std.meta.eql(ws, size)) {
+                ws = size;
+                break key_bytes;
             }
-            
-            dirty = nodes.items.len != previousNodeCount or
-                !std.meta.eql(canvas, previousCanvas) or
-                textCursor != previousTextCursor or 
-                currentMode != previousMode or
-                pendingMove != previousPendingMove or
-                !std.mem.eql(u8, editMessage, previousEditMessage);
+        };
+        const key = event_key orelse continue;
+
+        editMessage = "";
+        if (currentMode == .graph and key[0] == 's') {
+            editMessage = "Saved";
+            storage.saveFile(io, path, nodes.items, nextId) catch |err| {
+                editMessage = @errorName(err);
+            };
+        } else if (try processKeyPress(
+            key,
+            &nodes,
+            &activeNode,
+            &pendingMove,
+            &currentMode,
+            allocator,
+            &canvas,
+            &textCursor,
+            &nextId,
+            &editMessage,
+            &geometry,
+        )) {
+            break;
         }
     }
 }

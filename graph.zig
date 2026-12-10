@@ -6,6 +6,14 @@ pub const Position = struct {
     y: i32,
 };
 
+pub const GeometryRevision = struct {
+    value: u64 = 0,
+
+    fn advance(self: *GeometryRevision) void {
+        self.value +%= 1;
+    }
+};
+
 pub const Node = struct {
     id: u64,
     parent: ?*const Node = null,
@@ -49,9 +57,10 @@ fn boxWidthForTitle(title: []const u8) !i16 {
     return @intCast((titleWidth + 4) | 1);
 }
 
-fn updateTitleBox(nodes: []const *Node, node: *Node) !void {
+fn updateTitleBox(nodes: []const *Node, node: *Node, geometry: *GeometryRevision) !void {
     var candidate = getBoundingBox(node);
     candidate.width = try boxWidthForTitle(getTitle(node));
+    if (candidate.width == node.boxWidth) return;
 
     if (candidate.width > node.boxWidth) {
         for (nodes) |other| {
@@ -63,6 +72,7 @@ fn updateTitleBox(nodes: []const *Node, node: *Node) !void {
     }
 
     node.boxWidth = candidate.width;
+    geometry.advance();
 }
 
 pub fn initNode(pos: Position, description: std.ArrayList(u8), id: u64) !Node {
@@ -74,7 +84,7 @@ pub fn initNode(pos: Position, description: std.ArrayList(u8), id: u64) !Node {
     };
 }
 
-pub fn createNode(nodes: *std.ArrayList(*Node), allocator: std.mem.Allocator, cursor: Position, nextId: *u64) !void {
+pub fn createNode(nodes: *std.ArrayList(*Node), allocator: std.mem.Allocator, cursor: Position, nextId: *u64, geometry: *GeometryRevision) !void {
     if (nextId.* == std.math.maxInt(u64))
         return error.NodeIdExhausted;
 
@@ -100,9 +110,10 @@ pub fn createNode(nodes: *std.ArrayList(*Node), allocator: std.mem.Allocator, cu
 
     try nodes.append(allocator, node);
     nextId.* += 1;
+    geometry.advance();
 }
 
-pub fn moveNode(nodes: []const *Node, node: *Node, destination: Position) !void {
+pub fn moveNode(nodes: []const *Node, node: *Node, destination: Position, geometry: *GeometryRevision) !void {
     var destinationBox = getBoundingBox(node);
     destinationBox.center = destination;
 
@@ -113,7 +124,10 @@ pub fn moveNode(nodes: []const *Node, node: *Node, destination: Position) !void 
         }
     }
 
-    node.pos = destination;
+    if (!std.meta.eql(node.pos, destination)) {
+        node.pos = destination;
+        geometry.advance();
+    }
 }
 
 pub fn getBoundingBox(node: *const Node) BoundingBox {
@@ -136,12 +150,13 @@ pub fn getNodeAtCursor(nodes: *std.ArrayList(*Node), cursor: Position) !*Node {
 }
 
 // Transfers ownership of the removed node to the caller.
-pub fn removeNodeAtCursor(nodes: *std.ArrayList(*Node), cursor: Position) error{NodeNotFound}!*Node {
+pub fn removeNodeAtCursor(nodes: *std.ArrayList(*Node), cursor: Position, geometry: *GeometryRevision) error{NodeNotFound}!*Node {
     const index = try getNodeIndexAtCursor(nodes.items, cursor);
     const removed = nodes.orderedRemove(index);
     for (nodes.items) |node| {
         if (node.parent == removed) node.parent = null;
     }
+    geometry.advance();
     return removed;
 }
 
@@ -164,7 +179,7 @@ fn boxesOverlap(boxa: BoundingBox, boxb: BoundingBox) bool{
         @abs(dy) <= @abs(@divTrunc(boxa.height, 2)) + @abs(@divTrunc(boxb.height, 2));
 }
 
-pub fn insertText(nodes: []const *Node, node: *Node, allocator: std.mem.Allocator, offset: usize, bytes: []const u8) !void {
+pub fn insertText(nodes: []const *Node, node: *Node, allocator: std.mem.Allocator, offset: usize, bytes: []const u8, geometry: *GeometryRevision) !void {
     if (offset > node.*.description.items.len) return error.InvalidTextOffset;
     
     const editsTitle = (offset <= getTitle(node).len);
@@ -173,11 +188,11 @@ pub fn insertText(nodes: []const *Node, node: *Node, allocator: std.mem.Allocato
     errdefer node.*.description.replaceRangeAssumeCapacity(offset, bytes.len, "");
     
     if (editsTitle) {
-        try updateTitleBox(nodes, node);
+        try updateTitleBox(nodes, node, geometry);
     }
 }
 
-pub fn deleteText(nodes: []const *Node, node: *Node, offset: usize) !usize {
+pub fn deleteText(nodes: []const *Node, node: *Node, offset: usize, geometry: *GeometryRevision) !usize {
     const content = node.*.description.items;
     if (offset > content.len or (offset < content.len and (content[offset] & 0xc0) == 0x80))
         return error.InvaildTextOffset;
@@ -199,12 +214,12 @@ pub fn deleteText(nodes: []const *Node, node: *Node, offset: usize) !usize {
     errdefer node.description.insertSliceAssumeCapacity(start, saved[0..removedLen]);
 
     if (editsTitle) {
-        try updateTitleBox(nodes, node);
+        try updateTitleBox(nodes, node, geometry);
     }
     return start;
 }
 
-pub fn setParent(nodes: []const *Node, child: *Node, title: []const u8) error {
+pub fn setParent(nodes: []const *Node, child: *Node, title: []const u8, geometry: *GeometryRevision) error {
     ParentNotFound, AmbiguiousParentTitle, ParentAlreadySet, ParentCycle,
 } !void {
     var match: ?*const Node = null;
@@ -222,4 +237,5 @@ pub fn setParent(nodes: []const *Node, child: *Node, title: []const u8) error {
         if (node == child) return error.ParentCycle;
     }
     child.parent = parent;
+    geometry.advance();
 }

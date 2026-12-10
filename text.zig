@@ -237,7 +237,7 @@ pub fn moveVertical(
     return target.start + prefix.content.len;
 }
 
-fn codepointWidth(cp: u21) usize {   
+pub fn codepointWidth(cp: u21) usize {
     var left: usize = 0;
     var right: usize = double_width.len;
     while (left < right) {        
