@@ -22,6 +22,7 @@ fn processKeyPress(
     nextId: *u64,
     editMessage: *[]const u8,
     geometry: *graph.GeometryRevision,
+    agentQuestion: *std.ArrayList(u8),
     ) !bool {
     const key = keyBytes[0];
     switch (currentMode.*) {
@@ -82,6 +83,7 @@ fn processKeyPress(
                 "";
         
             switch (key) {
+                'g' => mode.changeMode(currentMode, .agent),
                 'i' => {
                     if (currentMode.* == .normal)
                         mode.changeMode(currentMode, .insert);
@@ -197,7 +199,23 @@ fn processKeyPress(
                 },
                 else => {},
             }            
-        }
+        },
+        .agent => {
+            switch (key) {
+                '\x1b' => {
+                    agentQuestion.clearRetainingCapacity();
+                    mode.changeMode(currentMode, .normal);
+                },
+                '\x08', '\x7f' => {
+                    if (agentQuestion.items.len == 0) return false;
+                    var start = agentQuestion.items.len - 1;
+                    while (agentQuestion.items[start] & 0xc0 == 0x80) start -= 1;
+                    agentQuestion.shrinkRetainingCapacity(start);
+                },
+                ' '...'~', 0xc2...0xf4 => try agentQuestion.appendSlice(allocator, keyBytes),
+                else => {},
+            }
+        },
     }
     return false;
 }
@@ -252,6 +270,8 @@ pub fn main(init: std.process.Init) !void {
     var textCursor: usize = 0;
     var editMessage: []const u8 = "";
     var utf8Input: input.Utf8Input = .{};
+    var agentQuestion: std.ArrayList(u8) = .empty;
+    defer agentQuestion.deinit(allocator);
                
     try renderer.initScreen(io);
     defer renderer.deinitScreen(io) catch {};
@@ -266,7 +286,7 @@ pub fn main(init: std.process.Init) !void {
             canvas.keepVisible(canvas.cursor, ws.col, ws.row);
         }
         var view = canvas;
-        if (currentMode != .graph) {
+        if (currentMode == .normal or currentMode == .insert) {
             if (activeNode) |node| view.keepVisible(node.pos, ws.col / 2, ws.row);
         }
 
@@ -279,6 +299,7 @@ pub fn main(init: std.process.Init) !void {
             .text_cursor = textCursor,
             .message = editMessage,
             .geometry_revision = geometry.value,
+            .agent_question = agentQuestion.items,
         });
 
         const event_key: ?[]const u8 = while (true) {
@@ -312,6 +333,7 @@ pub fn main(init: std.process.Init) !void {
             &nextId,
             &editMessage,
             &geometry,
+            &agentQuestion,
         )) {
             break;
         }
