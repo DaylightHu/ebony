@@ -152,6 +152,8 @@ pub const Frame = struct {
     message: []const u8 = "",
     geometry_revision: u64 = 0,
     agent_question: []const u8 = "",
+    agent_model: []const u8 = "",
+    agent_message: []const u8 = "",
 };
 
 const Cursor = struct {
@@ -444,8 +446,8 @@ fn drawTextFrame(target: TextFrame, ws: std.posix.winsize, frame: Frame) !Cursor
         for (0..ws.row) |y| target.putGlyph(@intCast(y + 1), divider_col, heavyBorder.vertical, 1, .default);
     }
     if (frame.current_mode == .agent) {
-        if (divider_col > 0) try drawContent(target, ws.row, 1, @intCast(divider_col - 1), frame.description);
-        return drawAgentPane(target, ws, pane_col, frame.agent_question);
+        if (divider_col > 0) try drawContent(target, 1, ws.row, 1, @intCast(divider_col - 1), frame.description);
+        return drawAgentPane(target, ws, pane_col, frame);
     }
 
     const viewport = getViewport(ws, frame.current_mode);
@@ -463,7 +465,7 @@ fn drawTextFrame(target: TextFrame, ws: std.posix.winsize, frame: Frame) !Cursor
 
     if (frame.current_mode != .graph) {
         const pane_width = ws.col - divider_col;
-        if (pane_width >= 4) try drawContent(target, ws.row, pane_col, @intCast(pane_width), frame.description);
+        if (pane_width >= 4) try drawContent(target, 1, ws.row, pane_col, @intCast(pane_width), frame.description);
         const flag = if (frame.current_mode == .normal) " --NORMAL--" else " --INSERT--";
         try target.putText(ws.row, pane_col, flag);
     }
@@ -475,23 +477,27 @@ fn drawTextFrame(target: TextFrame, ws: std.posix.winsize, frame: Frame) !Cursor
     return frameCursor(ws, frame);
 }
 
-fn drawAgentPane(target: TextFrame, ws: std.posix.winsize, pane_col: i64, question: []const u8) !Cursor {
-    if (ws.row > 1) try target.putText(1, pane_col, "Agent");
+fn drawAgentPane(target: TextFrame, ws: std.posix.winsize, pane_col: i64, frame: Frame) !Cursor {
+    if (ws.row > 1) {
+        try target.putText(1, pane_col, "Agent");
+        try target.putText(1, pane_col + 7, frame.agent_model);
+        try drawContent(target, 2, ws.row, pane_col, @intCast(ws.col - pane_col + 1), frame.agent_message);
+    }
     const prompt: []const u8 = if (ws.col >= pane_col + 2) "> " else "";
     try target.putText(ws.row, pane_col, prompt);
     const input_col = pane_col + @as(i64, @intCast(prompt.len));
     // Keep one cell for the cursor at the end of the visible input.
     const visible_width: usize = @intCast(ws.col - input_col);
-    const width = try text.displayWidth(question);
+    const width = try text.displayWidth(frame.agent_question);
     const skip = width -| visible_width;
-    const visible = try text.clipColumns(question, skip, visible_width);
+    const visible = try text.clipColumns(frame.agent_question, skip, visible_width);
     try target.putText(ws.row, input_col + @as(i64, @intCast(visible.offset)), visible.content);
 
     return .{ .position = .{ .x = input_col + @as(i64, @intCast(width - skip)), .y = ws.row }, .style = 6 };
 }
 
-fn drawContent(frame: TextFrame, rows: u16, col: i64, max_width: usize, description: []const u8) !void {
-    var row: i64 = 1;
+fn drawContent(frame: TextFrame, first_row: u16, rows: u16, col: i64, max_width: usize, description: []const u8) !void {
+    var row: i64 = first_row;
     var iter = std.mem.splitScalar(u8, description, '\n');
     while (row < rows) {
         var line = iter.next() orelse break;

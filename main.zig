@@ -1,4 +1,5 @@
 const std = @import("std");
+const agent = @import("agent.zig");
 const graph = @import("graph.zig");
 const renderer = @import("renderer.zig");
 const mode = @import("mode.zig");
@@ -22,7 +23,8 @@ fn processKeyPress(
     nextId: *u64,
     editMessage: *[]const u8,
     geometry: *graph.GeometryRevision,
-    agentQuestion: *std.ArrayList(u8),
+    agentState: *agent.State,
+    io: std.Io,
     ) !bool {
     const key = keyBytes[0];
     switch (currentMode.*) {
@@ -201,18 +203,20 @@ fn processKeyPress(
             }            
         },
         .agent => {
+            if (agentState.pending != null and key != '\x1b') return false;
             switch (key) {
                 '\x1b' => {
-                    agentQuestion.clearRetainingCapacity();
+                    agentState.clear(io, allocator);
                     mode.changeMode(currentMode, .normal);
                 },
+                '\r', '\n' => agentState.submit(io, allocator),
                 '\x08', '\x7f' => {
-                    if (agentQuestion.items.len == 0) return false;
-                    var start = agentQuestion.items.len - 1;
-                    while (agentQuestion.items[start] & 0xc0 == 0x80) start -= 1;
-                    agentQuestion.shrinkRetainingCapacity(start);
+                    if (agentState.question.items.len == 0) return false;
+                    var start = agentState.question.items.len - 1;
+                    while (agentState.question.items[start] & 0xc0 == 0x80) start -= 1;
+                    agentState.question.shrinkRetainingCapacity(start);
                 },
-                ' '...'~', 0xc2...0xf4 => try agentQuestion.appendSlice(allocator, keyBytes),
+                ' '...'~', 0xc2...0xf4 => try agentState.question.appendSlice(allocator, keyBytes),
                 else => {},
             }
         },
@@ -270,8 +274,11 @@ pub fn main(init: std.process.Init) !void {
     var textCursor: usize = 0;
     var editMessage: []const u8 = "";
     var utf8Input: input.Utf8Input = .{};
-    var agentQuestion: std.ArrayList(u8) = .empty;
-    defer agentQuestion.deinit(allocator);
+    var agentState: agent.State = .{ .config = agent.loadConfig(io, init.arena.allocator(), init.environ_map) };
+    defer {
+        agentState.clear(io, allocator);
+        agentState.question.deinit(allocator);
+    }
                
     try renderer.initScreen(io);
     defer renderer.deinitScreen(io) catch {};
@@ -299,7 +306,9 @@ pub fn main(init: std.process.Init) !void {
             .text_cursor = textCursor,
             .message = editMessage,
             .geometry_revision = geometry.value,
-            .agent_question = agentQuestion.items,
+            .agent_question = agentState.question.items,
+            .agent_model = if (agentState.config) |config| config.agent.model else |_| "",
+            .agent_message = if (agentState.message.len > 0) agentState.message else agentState.result orelse "",
         });
 
         const event_key: ?[]const u8 = while (true) {
@@ -308,7 +317,8 @@ pub fn main(init: std.process.Init) !void {
             else
                 null;
             const size = try renderer.getScreenSize();
-            if (key_bytes != null or !std.meta.eql(ws, size)) {
+            const agent_updated = agentState.poll(io, allocator);
+            if (key_bytes != null or !std.meta.eql(ws, size) or agent_updated) {
                 ws = size;
                 break key_bytes;
             }
@@ -333,7 +343,8 @@ pub fn main(init: std.process.Init) !void {
             &nextId,
             &editMessage,
             &geometry,
-            &agentQuestion,
+            &agentState,
+            io,
         )) {
             break;
         }
