@@ -438,7 +438,15 @@ fn drawBox(
 }
 
 fn drawTextFrame(target: TextFrame, ws: std.posix.winsize, frame: Frame) !Cursor {
-    if (frame.current_mode == .agent) return drawAgentPane(target, ws, frame.description, frame.agent_question);
+    const divider_col: i64 = if (frame.current_mode == .agent and ws.col < 72) 0 else ws.col / 2 + 1;
+    const pane_col = divider_col + 1;
+    if (frame.current_mode != .graph and divider_col > 0) {
+        for (0..ws.row) |y| target.putGlyph(@intCast(y + 1), divider_col, heavyBorder.vertical, 1, .default);
+    }
+    if (frame.current_mode == .agent) {
+        if (divider_col > 0) try drawContent(target, ws.row, 1, @intCast(divider_col - 1), frame.description);
+        return drawAgentPane(target, ws, pane_col, frame.agent_question);
+    }
 
     const viewport = getViewport(ws, frame.current_mode);
     for (frame.nodes) |node| {
@@ -453,10 +461,7 @@ fn drawTextFrame(target: TextFrame, ws: std.posix.winsize, frame: Frame) !Cursor
         try drawBox(viewport, target, screenBox(center, graph.getBoundingBox(node)), node, heavyBorder, true);
     }
 
-    const divider_col: i64 = ws.col / 2 + 1;
-    const pane_col = divider_col + 1;
     if (frame.current_mode != .graph) {
-        for (0..ws.row) |y| target.putGlyph(@intCast(y + 1), divider_col, heavyBorder.vertical, 1, .default);
         const pane_width = ws.col - divider_col;
         if (pane_width >= 4) try drawContent(target, ws.row, pane_col, @intCast(pane_width), frame.description);
         const flag = if (frame.current_mode == .normal) " --NORMAL--" else " --INSERT--";
@@ -470,14 +475,7 @@ fn drawTextFrame(target: TextFrame, ws: std.posix.winsize, frame: Frame) !Cursor
     return frameCursor(ws, frame);
 }
 
-fn drawAgentPane(target: TextFrame, ws: std.posix.winsize, description: []const u8, question: []const u8) !Cursor {
-    const pane_col: i64 = if (ws.col >= 72) ws.col - ws.col / 3 + 1 else 1;
-    if (pane_col > 1) {
-        const divider_col = pane_col - 1;
-        try drawContent(target, ws.row, 1, @intCast(divider_col - 1), description);
-        for (0..ws.row) |y| target.putGlyph(@intCast(y + 1), divider_col, heavyBorder.vertical, 1, .default);
-    }
-
+fn drawAgentPane(target: TextFrame, ws: std.posix.winsize, pane_col: i64, question: []const u8) !Cursor {
     if (ws.row > 1) try target.putText(1, pane_col, "Agent");
     const prompt: []const u8 = if (ws.col >= pane_col + 2) "> " else "";
     try target.putText(ws.row, pane_col, prompt);
