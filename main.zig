@@ -318,6 +318,7 @@ pub fn main(init: std.process.Init) !void {
             .agent_model = if (agentState.config) |config| config.agent.model else |_| "",
             .agent_message = if (agentState.message.len > 0) agentState.message else agentState.result orelse "",
             .agent_reply_scroll = agentState.reply_scroll,
+            .agent_reply_revision = agentState.reply_revision,
         });
 
         const event_key: ?[]const u8 = while (true) {
