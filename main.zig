@@ -25,7 +25,7 @@ fn processKeyPress(
     geometry: *graph.GeometryRevision,
     agentState: *agent.State,
     io: std.Io,
-    editorWidth: usize,
+    ws: std.posix.winsize,
     ) !bool {
     const key = keyBytes[0];
     switch (currentMode.*) {
@@ -129,7 +129,7 @@ fn processKeyPress(
                         content,
                         textCursor.*,
                         key == 'j',
-                        editorWidth,
+                        renderer.editorTextWidth(ws),
                     );
                 },
         
@@ -211,7 +211,13 @@ fn processKeyPress(
                     agentState.clear(io, allocator);
                     mode.changeMode(currentMode, .normal);
                 },
-                '\r', '\n' => agentState.submit(io, allocator),
+                '\r', '\n' => agentState.submit(io, allocator, activeNode.* orelse return false, nodes.items),
+                0x04, 0x15 => { // Ctrl+D / Ctrl+U scroll the reply.
+                    const reply = agentState.result orelse return false;
+                    const limit = try renderer.agentReplyLimit(ws, reply);
+                    const top = @min(agentState.reply_scroll, limit);
+                    agentState.reply_scroll = if (key == 0x04) @min(top + 1, limit) else top -| 1;
+                },
                 '\x08', '\x7f' => {
                     if (agentState.question.items.len == 0) return false;
                     var start = agentState.question.items.len - 1;
@@ -311,6 +317,8 @@ pub fn main(init: std.process.Init) !void {
             .agent_question = agentState.question.items,
             .agent_model = if (agentState.config) |config| config.agent.model else |_| "",
             .agent_message = if (agentState.message.len > 0) agentState.message else agentState.result orelse "",
+            .agent_reply_scroll = agentState.reply_scroll,
+            .agent_reply_revision = agentState.reply_revision,
         });
 
         const event_key: ?[]const u8 = while (true) {
@@ -347,7 +355,7 @@ pub fn main(init: std.process.Init) !void {
             &geometry,
             &agentState,
             io,
-            renderer.editorTextWidth(ws),
+            ws,
         )) {
             break;
         }

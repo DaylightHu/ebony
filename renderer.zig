@@ -98,15 +98,19 @@ const inputBorder: Border = .{
 
 const Foreground = enum(u1) { default, red };
 const CellKind = enum(u2) { single, wide, continuation };
+const LinkIndex = u4;
+const ReplyLink = struct { offset: usize, url: []const u8 };
 const Cell = packed struct {
     glyph: u21 = ' ',
     kind: CellKind = .single,
     foreground: Foreground = .default,
+    link: LinkIndex = 0,
 };
 
 const TextFrame = struct {
     cells: []Cell,
     cols: u16,
+    reply_links: []const ReplyLink = &.{},
 
     // Coordinates are 1-based, like CUP and the graph viewport.
     fn row(self: TextFrame, y: i64) []Cell {
@@ -164,6 +168,8 @@ pub const Frame = struct {
     agent_question: []const u8 = "",
     agent_model: []const u8 = "",
     agent_message: []const u8 = "",
+    agent_reply_scroll: usize = 0,
+    agent_reply_revision: u64 = 0,
 };
 
 const Cursor = struct {
@@ -206,6 +212,7 @@ pub const RenderState = struct {
     next: std.ArrayList(Cell) = .empty,
     size: ?GridSize = null,
     cursor: ?Cursor = null,
+    agent_reply_revision: u64 = 0,
     editor_top: usize = 0,
     edge_key: ?EdgeKey = null,
     has_edge_image: bool = false,
@@ -225,7 +232,9 @@ pub const RenderState = struct {
         const count = @as(usize, ws.row) * ws.col;
         try self.next.resize(self.allocator, count);
         @memset(self.next.items, .{});
-        const next: TextFrame = .{ .cells = self.next.items, .cols = ws.col };
+        var links: [std.math.maxInt(LinkIndex)]ReplyLink = undefined;
+        const reply_links = if (frame.current_mode == .agent) replyLinks(frame.agent_message, &links) else &.{};
+        const next: TextFrame = .{ .cells = self.next.items, .cols = ws.col, .reply_links = reply_links };
         if (frame.current_mode == .graph) self.editor_top = 0;
         const cursor: ?Cursor = if (count != 0) try drawTextFrame(next, ws, frame, &self.editor_top) else null;
 
@@ -252,7 +261,7 @@ pub const RenderState = struct {
             }
         }
 
-        const text_wrote = try writeTextDiff(writer, self.previous.items, next);
+        const text_wrote = try writeTextDiff(writer, self.previous.items, next, self.agent_reply_revision != frame.agent_reply_revision);
         if (cursor) |value| {
             if (reset or self.cursor == null or self.cursor.?.style != value.style) {
                 try writer.print("\x1b[{d} q", .{value.style});
@@ -265,6 +274,7 @@ pub const RenderState = struct {
         std.mem.swap(std.ArrayList(Cell), &self.previous, &self.next);
         self.size = size;
         self.cursor = cursor;
+        self.agent_reply_revision = frame.agent_reply_revision;
         self.edge_key = edge_key;
         self.has_edge_image = has_edge_image;
     }
@@ -274,14 +284,16 @@ fn writePosition(writer: *std.Io.Writer, position: ScreenPosition) !void {
     try writer.print("\x1b[{d};{d}H", .{ position.y, position.x });
 }
 
-fn writeTextDiff(writer: *std.Io.Writer, previous: []const Cell, next: TextFrame) !bool {
+fn writeTextDiff(writer: *std.Io.Writer, previous: []const Cell, next: TextFrame, reply_changed: bool) !bool {
     var foreground: Foreground = .default;
+    var active_link: LinkIndex = 0;
     var wrote = false;
     var next_column: usize = 0;
     for (previous, next.cells, 0..) |old, cell, index| {
         const col = index % next.cols + 1;
         if (col == 1) next_column = 0;
-        if (cell.kind == .continuation or std.meta.eql(old, cell)) continue;
+        if (cell.kind == .continuation) continue;
+        if (std.meta.eql(old, cell) and !(reply_changed and cell.link != 0)) continue;
 
         if (col != next_column) {
             try writePosition(writer, .{ .x = @intCast(col), .y = @intCast(index / next.cols + 1) });
@@ -290,6 +302,11 @@ fn writeTextDiff(writer: *std.Io.Writer, previous: []const Cell, next: TextFrame
             foreground = cell.foreground;
             try writer.writeAll(if (foreground == .red) "\x1b[91m" else "\x1b[39m");
         }
+        if (cell.link != active_link) {
+            active_link = cell.link;
+            const url = if (active_link > 0) next.reply_links[active_link - 1].url else "";
+            try writer.print("\x1b]8;;{s}\x1b\\", .{url});
+        }
         var bytes: [4]u8 = undefined;
         const len = try std.unicode.utf8Encode(cell.glyph, &bytes);
         try writer.writeAll(bytes[0..len]);
@@ -297,6 +314,7 @@ fn writeTextDiff(writer: *std.Io.Writer, previous: []const Cell, next: TextFrame
         wrote = true;
     }
     if (foreground != .default) try writer.writeAll("\x1b[39m");
+    if (active_link != 0) try writer.writeAll("\x1b]8;;\x1b\\");
     return wrote;
 }
 
@@ -451,14 +469,18 @@ fn drawBox(
     if (visible.bottom == bounds.bottom) drawHorizontal(frame, bounds.bottom, visible, bounds, border, false, color);
 }
 
+fn dividerColumn(ws: std.posix.winsize, current_mode: Mode) u16 {
+    return if (current_mode == .agent and ws.col < 72) 0 else graphCols(ws, .normal) + 1;
+}
+
 fn drawTextFrame(target: TextFrame, ws: std.posix.winsize, frame: Frame, editor_top: *usize) !Cursor {
-    const divider_col: i64 = if (frame.current_mode == .agent and ws.col < 72) 0 else ws.col / 2 + 1;
+    const divider_col: i64 = dividerColumn(ws, frame.current_mode);
     const pane_col = divider_col + 1;
     if (frame.current_mode != .graph and divider_col > 0) {
         for (0..ws.row) |y| target.putGlyph(@intCast(y + 1), divider_col, heavyBorder.vertical, 1, .default);
     }
     if (frame.current_mode == .agent) {
-        if (divider_col > 0) try drawContent(target, 1, ws.row, 1, @intCast(divider_col - 1), frame.description, 0);
+        if (divider_col > 0) try drawContent(target, 1, ws.row, 1, @intCast(divider_col - 1), frame.description, 0, &.{});
         return drawAgentPane(target, ws, pane_col, frame);
     }
 
@@ -483,7 +505,7 @@ fn drawTextFrame(target: TextFrame, ws: std.posix.winsize, frame: Frame, editor_
         const body_rows: usize = ws.row -| 1;
         editor_top.* = @min(editor_top.*, caret.row);
         editor_top.* = @max(editor_top.*, caret.row -| (body_rows -| 1));
-        if (pane_width >= 4) try drawContent(target, 1, ws.row, pane_col, text_width, frame.description, editor_top.*);
+        if (pane_width >= 4) try drawContent(target, 1, ws.row, pane_col, text_width, frame.description, editor_top.*, &.{});
         position = .{ .x = pane_col + @as(i64, @intCast(caret.col)), .y = @intCast(caret.row - editor_top.* + 1) };
         const flag = if (frame.current_mode == .normal) " --NORMAL--" else " --INSERT--";
         try target.putText(ws.row, pane_col, flag);
@@ -504,14 +526,30 @@ fn drawTextFrame(target: TextFrame, ws: std.posix.winsize, frame: Frame, editor_
     };
 }
 
+const agent_input_rows = 3;
+const agent_box_height = agent_input_rows + 2;
+
+fn agentReplyRows(ws: std.posix.winsize, width: usize) u16 {
+    return if (ws.row > agent_box_height and width >= 12) ws.row - agent_box_height else ws.row -| 1;
+}
+
+pub fn agentReplyLimit(ws: std.posix.winsize, reply: []const u8) !usize {
+    const width = ws.col -| dividerColumn(ws, .agent);
+    var lines = text.VisualLines.init(reply, width);
+    var rows: usize = 0;
+    while (try lines.next()) |_| rows += 1;
+    return rows -| agentReplyRows(ws, width);
+}
+
 fn drawAgentPane(target: TextFrame, ws: std.posix.winsize, pane_col: i64, frame: Frame) !Cursor {
     const pane_width: usize = @intCast(ws.col - pane_col + 1);
-    var lines: [3][]const u8 = undefined;
-    const box_height: u16 = lines.len + 2;
-    if (ws.row > box_height and pane_width >= 12) {
-        const top = ws.row - box_height + 1;
+    const reply_end = agentReplyRows(ws, pane_width) + 1;
+    const scroll = if (frame.agent_reply_scroll == 0) 0 else @min(frame.agent_reply_scroll, try agentReplyLimit(ws, frame.agent_message));
+    try drawContent(target, 1, reply_end, pane_col, pane_width, frame.agent_message, scroll, target.reply_links);
+    if (reply_end < ws.row) {
+        var lines: [agent_input_rows][]const u8 = undefined;
+        const top = reply_end;
         const box: Viewport = .{ .left = pane_col + 1, .right = @as(i64, ws.col) - 1, .top = top, .bottom = ws.row };
-        try drawContent(target, 1, @intCast(box.top), pane_col, pane_width, frame.agent_message, 0);
         drawHorizontal(target, box.top, box, box, inputBorder, true, .default);
         drawHorizontal(target, box.bottom, box, box, inputBorder, false, .default);
         for (0..lines.len) |line| {
@@ -570,7 +608,6 @@ fn drawAgentPane(target: TextFrame, ws: std.posix.winsize, pane_col: i64, frame:
         };
     }
 
-    try drawContent(target, 1, ws.row, pane_col, pane_width, frame.agent_message, 0);
     const prompt: []const u8 = if (ws.col >= pane_col + 2) "> " else "";
     try target.putText(ws.row, pane_col, prompt);
     const input_col = pane_col + @as(i64, @intCast(prompt.len));
@@ -584,7 +621,28 @@ fn drawAgentPane(target: TextFrame, ws: std.posix.winsize, pane_col: i64, frame:
     return .{ .position = .{ .x = input_col + @as(i64, @intCast(width - skip)), .y = ws.row }, .style = 6 };
 }
 
-fn drawContent(frame: TextFrame, first_row: u16, rows: u16, col: i64, max_width: usize, description: []const u8, scroll: usize) !void {
+fn replyLinks(reply: []const u8, buffer: []ReplyLink) []const ReplyLink {
+    const label = "\n\nSources\n";
+    const start = (std.mem.lastIndexOf(u8, reply, label) orelse return &.{}) + label.len;
+    var lines = std.mem.splitScalar(u8, reply[start..], '\n');
+    var offset = start;
+    var count: usize = 0;
+    lines: while (lines.next()) |line| : (offset += line.len + 1) {
+        if (!std.mem.startsWith(u8, line, "    ")) continue;
+        const url = line[4..];
+        if (!std.ascii.startsWithIgnoreCase(url, "https://") and !std.ascii.startsWithIgnoreCase(url, "http://")) continue;
+        // OSC 8 targets must not contain terminal control characters.
+        for (url) |byte| {
+            if (byte < 0x21 or byte > 0x7e) continue :lines;
+        }
+        if (count == buffer.len) break;
+        buffer[count] = .{ .offset = offset + 4, .url = url };
+        count += 1;
+    }
+    return buffer[0..count];
+}
+
+fn drawContent(frame: TextFrame, first_row: u16, rows: u16, col: i64, max_width: usize, description: []const u8, scroll: usize, links: []const ReplyLink) !void {
     if (first_row >= rows or max_width == 0 or description.len == 0) return;
     var lines = text.VisualLines.init(description, max_width);
     for (0..scroll) |_| {
@@ -594,5 +652,35 @@ fn drawContent(frame: TextFrame, first_row: u16, rows: u16, col: i64, max_width:
     while (row < rows) : (row += 1) {
         const line = (try lines.next()) orelse break;
         try frame.putText(row, col, description[line.start..line.end]);
+        for (links, 0..) |link, index| {
+            if (line.end <= link.offset or line.start >= link.offset + link.url.len) continue;
+            const start = @max(line.start, link.offset);
+            const skip = try text.displayWidth(description[line.start..start]);
+            const end = @min(line.end, link.offset + link.url.len);
+            const width = @min(max_width -| skip, try text.displayWidth(description[start..end]));
+            const first = @as(usize, @intCast(col - 1)) + skip;
+            for (frame.row(row)[first..][0..width]) |*cell| cell.link = @intCast(index + 1);
+            break;
+        }
     }
+}
+
+test "an Agent source keeps one hyperlink target across wrapped rows" {
+    const ws: std.posix.winsize = .{ .row = 12, .col = 36, .xpixel = 0, .ypixel = 0 };
+    const url = "https://example.org/documentation/guide/collective-operations.html";
+    var display = RenderState.init(std.testing.allocator, false);
+    defer display.deinit();
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+
+    try display.present(&output.writer, ws, .{
+        .nodes = &.{},
+        .current_mode = .agent,
+        .agent_message = "Tree\n\nSources\n[1] Documentation\n    " ++ url,
+    });
+
+    const rendered: TextFrame = .{ .cells = display.previous.items, .cols = ws.col };
+    try std.testing.expectEqual(@as(LinkIndex, 1), rendered.row(5)[4].link);
+    try std.testing.expectEqual(@as(LinkIndex, 1), rendered.row(6)[0].link);
+    try std.testing.expect(std.mem.find(u8, output.written(), "\x1b]8;;" ++ url ++ "\x1b\\") != null);
 }
