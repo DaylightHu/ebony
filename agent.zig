@@ -175,9 +175,11 @@ const explore_prompt =
     \\{"report":{"revision":{"plan":{...},"why":"what the evidence changed","findings":[1]},
     \\ "example":{"text":"scenario or a practical check","findings":[1]},"later":["what can wait"],
     \\ "readings":[{"branch":1,"finding":1,"source":1,"read_for":"reading goal"}]}}
-    \\Every report field is optional. When declines or exhaustion stop searching,
-    \\finish with the draft and available evidence. If repair is present, correct
-    \\the previous reply. Return a plan if no draft exists, otherwise a report.
+    \\Each field inside report is optional. To finish with the existing draft,
+    \\omit revision. With no findings, keep the draft and omit revision in the
+    \\final report, including during repair. {"report":{}} is a valid completion
+    \\once a draft exists. If repair is present, correct the previous reply.
+    \\Return a plan if no draft exists, otherwise a report.
     \\Do not invent sources or write code.
 ;
 
@@ -380,7 +382,7 @@ fn explore(
         }
         const content = chat.choices[0].message.content orelse "";
         var problem: ?ExploreProblem = null;
-        const reply = std.json.parseFromSliceLeaky(ExploreReply, temp, content, .{}) catch |err| blk: {
+        var reply = std.json.parseFromSliceLeaky(ExploreReply, temp, content, .{}) catch |err| blk: {
             if (err == error.OutOfMemory) return err;
             problem = .{ .reason = "The reply does not match the Explore JSON format." };
             break :blk ExploreReply{};
@@ -394,9 +396,13 @@ fn explore(
                 problem = issue;
             } else if (reply.plan) |plan| {
                 problem = if (draft == null) validatePlan(plan) else .{ .reason = "Use the report's revision field to update the draft." };
-            } else if (reply.report) |report| {
+            } else if (reply.report) |*report| {
+                if (report.revision) |revision| {
+                    if (findings.items.len == 0 and reply.findings.len == 0 and revision.findings.len == 0)
+                        report.revision = null;
+                }
                 problem = if (draft) |plan|
-                    validateReport(report, plan, findings.items, reply.findings)
+                    validateReport(report.*, plan, findings.items, reply.findings)
                 else
                     .{ .reason = "Propose a draft before reporting." };
             } else if (repair != null or search_stop != null) {
@@ -407,10 +413,14 @@ fn explore(
         }
         if (problem) |issue| {
             if (repair != null) {
-                const message = if (issue.branch) |branch|
-                    try std.fmt.allocPrint(temp, "Explore could not complete the reply. Branch {d}: {s}", .{ branch, issue.reason })
+                const summary = if (draft != null)
+                    "Showing the draft. The model reply failed validation after retry."
                 else
-                    try std.fmt.allocPrint(temp, "Explore could not complete the reply. {s}", .{issue.reason});
+                    "The model reply failed validation after retry.";
+                const message = if (issue.branch) |branch|
+                    try std.fmt.allocPrint(temp, "{s} Branch {d}: {s}", .{ summary, branch, issue.reason })
+                else
+                    try std.fmt.allocPrint(temp, "{s} {s}", .{ summary, issue.reason });
                 if (draft) |plan| return renderExplore(allocator, plan, .{}, sources.items, findings.items, research.items, message);
                 return allocator.dupe(u8, message);
             }
@@ -640,8 +650,10 @@ fn validateReport(report: ExploreReport, draft: ExplorePlan, previous: []const R
     var plan = draft;
     if (report.revision) |revision| {
         if (validatePlan(revision.plan)) |problem| return problem;
-        if (!isParagraph(revision.why) or revision.findings.len == 0)
-            return .{ .reason = "Explain the change and identify the findings that justify it." };
+        if (!isParagraph(revision.why))
+            return .{ .reason = "Give the revision a nonempty, single-line reason." };
+        if (revision.findings.len == 0)
+            return .{ .reason = "The revision cites no findings." };
         for (revision.findings) |id| {
             if (id == 0 or id > finding_count) return .{ .reason = "The revision references an unknown finding." };
         }
