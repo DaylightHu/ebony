@@ -164,6 +164,7 @@ pub const Frame = struct {
     agent_question: []const u8 = "",
     agent_model: []const u8 = "",
     agent_message: []const u8 = "",
+    agent_reply_scroll: usize = 0,
 };
 
 const Cursor = struct {
@@ -451,8 +452,12 @@ fn drawBox(
     if (visible.bottom == bounds.bottom) drawHorizontal(frame, bounds.bottom, visible, bounds, border, false, color);
 }
 
+fn dividerColumn(ws: std.posix.winsize, current_mode: Mode) u16 {
+    return if (current_mode == .agent and ws.col < 72) 0 else graphCols(ws, .normal) + 1;
+}
+
 fn drawTextFrame(target: TextFrame, ws: std.posix.winsize, frame: Frame, editor_top: *usize) !Cursor {
-    const divider_col: i64 = if (frame.current_mode == .agent and ws.col < 72) 0 else ws.col / 2 + 1;
+    const divider_col: i64 = dividerColumn(ws, frame.current_mode);
     const pane_col = divider_col + 1;
     if (frame.current_mode != .graph and divider_col > 0) {
         for (0..ws.row) |y| target.putGlyph(@intCast(y + 1), divider_col, heavyBorder.vertical, 1, .default);
@@ -504,14 +509,31 @@ fn drawTextFrame(target: TextFrame, ws: std.posix.winsize, frame: Frame, editor_
     };
 }
 
+const agent_input_rows = 3;
+const agent_box_height = agent_input_rows + 2;
+
+fn agentReplyRows(ws: std.posix.winsize, width: usize) u16 {
+    return if (ws.row > agent_box_height and width >= 12) ws.row - agent_box_height else ws.row -| 1;
+}
+
+pub fn agentReplyLimit(ws: std.posix.winsize, reply: []const u8) !usize {
+    const width = ws.col -| dividerColumn(ws, .agent);
+    var lines = text.VisualLines.init(reply, width);
+    var rows: usize = 0;
+    while (try lines.next()) |_| rows += 1;
+    return rows -| agentReplyRows(ws, width);
+}
+
 fn drawAgentPane(target: TextFrame, ws: std.posix.winsize, pane_col: i64, frame: Frame) !Cursor {
     const pane_width: usize = @intCast(ws.col - pane_col + 1);
-    var lines: [3][]const u8 = undefined;
-    const box_height: u16 = lines.len + 2;
-    if (ws.row > box_height and pane_width >= 12) {
-        const top = ws.row - box_height + 1;
+    const reply_end = agentReplyRows(ws, pane_width) + 1;
+    const scroll = if (frame.agent_reply_scroll == 0) 0 else
+        @min(frame.agent_reply_scroll, try agentReplyLimit(ws, frame.agent_message));
+    try drawContent(target, 1, reply_end, pane_col, pane_width, frame.agent_message, scroll);
+    if (reply_end < ws.row) {
+        var lines: [agent_input_rows][]const u8 = undefined;
+        const top = reply_end;
         const box: Viewport = .{ .left = pane_col + 1, .right = @as(i64, ws.col) - 1, .top = top, .bottom = ws.row };
-        try drawContent(target, 1, @intCast(box.top), pane_col, pane_width, frame.agent_message, 0);
         drawHorizontal(target, box.top, box, box, inputBorder, true, .default);
         drawHorizontal(target, box.bottom, box, box, inputBorder, false, .default);
         for (0..lines.len) |line| {
@@ -570,7 +592,6 @@ fn drawAgentPane(target: TextFrame, ws: std.posix.winsize, pane_col: i64, frame:
         };
     }
 
-    try drawContent(target, 1, ws.row, pane_col, pane_width, frame.agent_message, 0);
     const prompt: []const u8 = if (ws.col >= pane_col + 2) "> " else "";
     try target.putText(ws.row, pane_col, prompt);
     const input_col = pane_col + @as(i64, @intCast(prompt.len));
