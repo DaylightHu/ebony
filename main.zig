@@ -25,6 +25,7 @@ fn processKeyPress(
     geometry: *graph.GeometryRevision,
     agentState: *agent.State,
     io: std.Io,
+    editorWidth: usize,
     ) !bool {
     const key = keyBytes[0];
     switch (currentMode.*) {
@@ -128,6 +129,7 @@ fn processKeyPress(
                         content,
                         textCursor.*,
                         key == 'j',
+                        editorWidth,
                     );
                 },
         
@@ -345,6 +347,7 @@ pub fn main(init: std.process.Init) !void {
             &geometry,
             &agentState,
             io,
+            renderer.editorTextWidth(ws),
         )) {
             break;
         }

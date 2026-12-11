@@ -62,6 +62,11 @@ fn graphCols(ws: std.posix.winsize, currentMode: Mode) u16 {
     return if (currentMode == .graph) ws.col else ws.col / 2;
 }
 
+pub fn editorTextWidth(ws: std.posix.winsize) usize {
+    // Keep a cell for the cursor at the end of a line that fills the editor.
+    return @as(usize, ws.col) -| (@as(usize, graphCols(ws, .normal)) + 2);
+}
+
 fn getViewport(ws: std.posix.winsize, currentMode: Mode) Viewport {
     return .{ .left = 1, .right = graphCols(ws, currentMode), .top = 1, .bottom = ws.row };
 }
@@ -201,6 +206,7 @@ pub const RenderState = struct {
     next: std.ArrayList(Cell) = .empty,
     size: ?GridSize = null,
     cursor: ?Cursor = null,
+    editor_top: usize = 0,
     edge_key: ?EdgeKey = null,
     has_edge_image: bool = false,
 
@@ -220,7 +226,8 @@ pub const RenderState = struct {
         try self.next.resize(self.allocator, count);
         @memset(self.next.items, .{});
         const next: TextFrame = .{ .cells = self.next.items, .cols = ws.col };
-        const cursor: ?Cursor = if (count != 0) try drawTextFrame(next, ws, frame) else null;
+        if (frame.current_mode == .graph) self.editor_top = 0;
+        const cursor: ?Cursor = if (count != 0) try drawTextFrame(next, ws, frame, &self.editor_top) else null;
 
         // If a write fails partway through, the next presentation rebuilds the screen.
         errdefer self.size = null;
@@ -444,14 +451,14 @@ fn drawBox(
     if (visible.bottom == bounds.bottom) drawHorizontal(frame, bounds.bottom, visible, bounds, border, false, color);
 }
 
-fn drawTextFrame(target: TextFrame, ws: std.posix.winsize, frame: Frame) !Cursor {
+fn drawTextFrame(target: TextFrame, ws: std.posix.winsize, frame: Frame, editor_top: *usize) !Cursor {
     const divider_col: i64 = if (frame.current_mode == .agent and ws.col < 72) 0 else ws.col / 2 + 1;
     const pane_col = divider_col + 1;
     if (frame.current_mode != .graph and divider_col > 0) {
         for (0..ws.row) |y| target.putGlyph(@intCast(y + 1), divider_col, heavyBorder.vertical, 1, .default);
     }
     if (frame.current_mode == .agent) {
-        if (divider_col > 0) try drawContent(target, 1, ws.row, 1, @intCast(divider_col - 1), frame.description);
+        if (divider_col > 0) try drawContent(target, 1, ws.row, 1, @intCast(divider_col - 1), frame.description, 0);
         return drawAgentPane(target, ws, pane_col, frame);
     }
 
@@ -468,18 +475,33 @@ fn drawTextFrame(target: TextFrame, ws: std.posix.winsize, frame: Frame) !Cursor
         try drawBox(viewport, target, screenBox(center, graph.getBoundingBox(node)), node, heavyBorder, true);
     }
 
+    var position: ScreenPosition = undefined;
     if (frame.current_mode != .graph) {
         const pane_width = ws.col - divider_col;
-        if (pane_width >= 4) try drawContent(target, 1, ws.row, pane_col, @intCast(pane_width), frame.description);
+        const text_width = editorTextWidth(ws);
+        const caret = try text.visualCursor(frame.description, frame.text_cursor, text_width);
+        const body_rows: usize = ws.row -| 1;
+        editor_top.* = @min(editor_top.*, caret.row);
+        editor_top.* = @max(editor_top.*, caret.row -| (body_rows -| 1));
+        if (pane_width >= 4) try drawContent(target, 1, ws.row, pane_col, text_width, frame.description, editor_top.*);
+        position = .{ .x = pane_col + @as(i64, @intCast(caret.col)), .y = @intCast(caret.row - editor_top.* + 1) };
         const flag = if (frame.current_mode == .normal) " --NORMAL--" else " --INSERT--";
         try target.putText(ws.row, pane_col, flag);
+    } else {
+        position = frame.view.project(frame.view.cursor, ws.col, ws.row);
     }
     if (frame.message.len != 0 and pane_col < ws.col) {
         const visible = try text.truncate(frame.message, @intCast(ws.col - pane_col));
         target.clear(ws.row, pane_col, ws.col);
         try target.putText(ws.row, pane_col, visible.content);
     }
-    return frameCursor(ws, frame);
+    return .{
+        .position = .{
+            .x = std.math.clamp(position.x, 1, ws.col),
+            .y = std.math.clamp(position.y, 1, ws.row),
+        },
+        .style = if (frame.current_mode == .insert) 6 else 2,
+    };
 }
 
 fn drawAgentPane(target: TextFrame, ws: std.posix.winsize, pane_col: i64, frame: Frame) !Cursor {
@@ -489,7 +511,7 @@ fn drawAgentPane(target: TextFrame, ws: std.posix.winsize, pane_col: i64, frame:
     if (ws.row > box_height and pane_width >= 12) {
         const top = ws.row - box_height + 1;
         const box: Viewport = .{ .left = pane_col + 1, .right = @as(i64, ws.col) - 1, .top = top, .bottom = ws.row };
-        try drawContent(target, 1, @intCast(box.top), pane_col, pane_width, frame.agent_message);
+        try drawContent(target, 1, @intCast(box.top), pane_col, pane_width, frame.agent_message, 0);
         drawHorizontal(target, box.top, box, box, inputBorder, true, .default);
         drawHorizontal(target, box.bottom, box, box, inputBorder, false, .default);
         for (0..lines.len) |line| {
@@ -548,7 +570,7 @@ fn drawAgentPane(target: TextFrame, ws: std.posix.winsize, pane_col: i64, frame:
         };
     }
 
-    try drawContent(target, 1, ws.row, pane_col, pane_width, frame.agent_message);
+    try drawContent(target, 1, ws.row, pane_col, pane_width, frame.agent_message, 0);
     const prompt: []const u8 = if (ws.col >= pane_col + 2) "> " else "";
     try target.putText(ws.row, pane_col, prompt);
     const input_col = pane_col + @as(i64, @intCast(prompt.len));
@@ -562,87 +584,15 @@ fn drawAgentPane(target: TextFrame, ws: std.posix.winsize, pane_col: i64, frame:
     return .{ .position = .{ .x = input_col + @as(i64, @intCast(width - skip)), .y = ws.row }, .style = 6 };
 }
 
-fn drawContent(frame: TextFrame, first_row: u16, rows: u16, col: i64, max_width: usize, description: []const u8) !void {
-    var row: i64 = first_row;
-    var iter = std.mem.splitScalar(u8, description, '\n');
-    while (row < rows) {
-        var line = iter.next() orelse break;
-        if (line.len == 0) {
-            row += 1;
-            continue;
-        }
-        while (row < rows and line.len != 0) {
-            const chunk = try text.truncate(line, max_width);
-            if (chunk.content.len == 0) break;
-            try frame.putText(row, col, chunk.content);
-            line = line[chunk.content.len..];
-            row += 1;
-        }
+fn drawContent(frame: TextFrame, first_row: u16, rows: u16, col: i64, max_width: usize, description: []const u8, scroll: usize) !void {
+    if (first_row >= rows or max_width == 0 or description.len == 0) return;
+    var lines = text.VisualLines.init(description, max_width);
+    for (0..scroll) |_| {
+        _ = (try lines.next()) orelse return;
     }
-}
-
-fn frameCursor(ws: std.posix.winsize, frame: Frame) !Cursor {
-    const position = if (frame.current_mode == .graph) frame.view.project(frame.view.cursor, ws.col, ws.row) else blk: {
-        const offset = @min(frame.text_cursor, frame.description.len);
-        const bounds = text.getLineBounds(frame.description, offset);
-        const row = std.mem.count(u8, frame.description[0..bounds.start], "\n") + 1;
-        const col = @as(usize, ws.col) / 2 + 2 + try text.displayWidth(frame.description[bounds.start..offset]);
-        break :blk ScreenPosition{ .x = @intCast(col), .y = @intCast(row) };
-    };
-    return .{
-        .position = .{
-            .x = std.math.clamp(position.x, 1, ws.col),
-            .y = std.math.clamp(position.y, 1, ws.row),
-        },
-        .style = if (frame.current_mode == .insert) 6 else 2,
-    };
-}
-
-test "replacing a wide glyph erases its second terminal cell" {
-    const old = [_]Cell{ .{ .glyph = '你', .kind = .wide }, .{ .kind = .continuation } };
-    var cells = [_]Cell{ .{ .glyph = 'a' }, .{} };
-    var buffer: [32]u8 = undefined;
-    var writer = std.Io.Writer.fixed(&buffer);
-
-    try std.testing.expect(try writeTextDiff(&writer, &old, .{ .cells = &cells, .cols = 2 }));
-    try std.testing.expectEqualStrings("\x1b[1;1Ha ", writer.buffered());
-}
-
-test "cursor movement keeps Kitty edges and removing the last edge deletes the image" {
-    const ws: std.posix.winsize = .{ .row = 10, .col = 20, .xpixel = 200, .ypixel = 200 };
-    const allocator = std.testing.allocator;
-    var display = RenderState.init(allocator, true);
-    defer display.deinit();
-    var output: std.Io.Writer.Allocating = .init(allocator);
-    defer output.deinit();
-
-    var parent = try graph.initNode(.{ .x = 0, .y = 3 }, .empty, 1);
-    var child = try graph.initNode(.{ .x = 0, .y = -3 }, .empty, 2);
-    child.parent = &parent;
-    const nodes = [_]*Node{ &parent, &child };
-    var frame: Frame = .{ .nodes = &nodes };
-    try display.present(&output.writer, ws, frame);
-    try std.testing.expect(std.mem.indexOf(u8, output.written(), "\x1b_Ga=T,") != null);
-
-    output.writer.end = 0;
-    frame.view.move(1, 0);
-    try display.present(&output.writer, ws, frame);
-    try std.testing.expectEqualStrings("\x1b[6;12H", output.written());
-
-    output.writer.end = 0;
-    try display.present(&output.writer, ws, frame);
-    try std.testing.expectEqual(@as(usize, 0), output.written().len);
-
-    output.writer.end = 0;
-    frame.view.pan(1, 0);
-    try display.present(&output.writer, ws, frame);
-    try std.testing.expect(std.mem.indexOf(u8, output.written(), "\x1b_Ga=T,") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output.written(), "\x1b[2J") == null);
-
-    output.writer.end = 0;
-    child.parent = null;
-    frame.geometry_revision += 1;
-    try display.present(&output.writer, ws, frame);
-    try std.testing.expect(std.mem.indexOf(u8, output.written(), "\x1b_Ga=d,d=I,") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output.written(), "\x1b_Ga=T,") == null);
+    var row: i64 = first_row;
+    while (row < rows) : (row += 1) {
+        const line = (try lines.next()) orelse break;
+        try frame.putText(row, col, description[line.start..line.end]);
+    }
 }

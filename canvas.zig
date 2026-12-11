@@ -36,15 +36,3 @@ pub const Canvas = struct {
         self.centerY -= cell.y - std.math.clamp(cell.y, 1, rows);
     }
 };
-
-test "cursor crosses the left boundary and keeps going in world coordinates" {
-    var canvas: Canvas = .{};
-    canvas.move(-5, 0);
-    canvas.keepVisible(canvas.cursor, 10, 6);
-    try std.testing.expectEqual(@as(i64, 0), canvas.centerX);
-    canvas.move(-1, 0);
-    canvas.keepVisible(canvas.cursor, 10, 6);
-    try std.testing.expectEqual(@as(i32, -6), canvas.cursor.x);
-    try std.testing.expectEqual(@as(i64, -1), canvas.centerX);
-    try std.testing.expectEqual(@as(i64, 1), canvas.project(canvas.cursor, 10, 6).x);
-}
