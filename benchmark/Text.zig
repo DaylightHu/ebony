@@ -3,6 +3,7 @@ const text = @import("../text.zig");
 const Benchmark = @import("Benchmark.zig");
 
 const mixed_line = "Zig 中文测试";
+const mixed_line_columns = text.displayWidth(mixed_line) catch unreachable;
 const mixed_64 = repeat(mixed_line, 8);
 const mixed_1024 = repeat(mixed_line, 128);
 const ascii_64 = repeat("New Node", 8);
@@ -38,6 +39,6 @@ fn truncate(content: []const u8) !void {
 
 fn moveVertical(content: []const u8) !void {
     std.mem.doNotOptimizeAway(content);
-    const offset = try text.moveVertical(content, "Zig 中文".len, true);
+    const offset = try text.moveVertical(content, "Zig 中文".len, true, mixed_line_columns);
     std.mem.doNotOptimizeAway(offset);
 }

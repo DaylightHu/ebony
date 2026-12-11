@@ -209,32 +209,79 @@ pub fn getLineBounds(content: []const u8, offset: usize) LineBounds {
     };
 }
 
-pub fn moveVertical(
-    content: []const u8, offset: usize, down: bool,
-) !usize {
+pub const VisualLines = struct {
+    content: []const u8,
+    columns: usize,
+    next_start: ?usize = 0,
+
+    const Line = struct {
+        start: usize,
+        end: usize,
+        last: usize,
+        wraps: bool,
+    };
+
+    pub fn init(content: []const u8, columns: usize) VisualLines {
+        return .{ .content = content, .columns = @max(2, columns) };
+    }
+
+    pub fn next(self: *VisualLines) !?Line {
+        const start = self.next_start orelse return null;
+        var end = start;
+        var width: usize = 0;
+        var last = start;
+        while (end < self.content.len and self.content[end] != '\n') {
+            const len = std.unicode.utf8ByteSequenceLength(self.content[end]) catch return error.InvalidUtf8;
+            if (len > self.content.len - end) return error.InvalidUtf8;
+            const cp = std.unicode.utf8Decode(self.content[end..][0..len]) catch return error.InvalidUtf8;
+            const cell_width = codepointWidth(cp);
+            if (width + cell_width > self.columns) {
+                self.next_start = end;
+                return .{ .start = start, .end = end, .last = last, .wraps = true };
+            }
+            width += cell_width;
+            last = end;
+            end += len;
+        }
+        self.next_start = if (end < self.content.len) end + 1 else null;
+        return .{ .start = start, .end = end, .last = last, .wraps = false };
+    }
+};
+
+const VisualCursor = struct {
+    row: usize,
+    col: usize,
+    previous: ?VisualLines.Line,
+    next: ?VisualLines.Line,
+};
+
+pub fn visualCursor(content: []const u8, offset: usize, columns: usize) !VisualCursor {
     const cursor = @min(offset, content.len);
-    const bounds = getLineBounds(content, cursor);
+    var lines = VisualLines.init(content, columns);
+    var row: usize = 0;
+    var previous: ?VisualLines.Line = null;
+    while (try lines.next()) |line| : (row += 1) {
+        // An offset at a soft wrap is the first character of the next screen row.
+        if (cursor < line.end or (cursor == line.end and !line.wraps)) {
+            return .{
+                .row = row,
+                .col = try displayWidth(content[line.start..cursor]),
+                .previous = previous,
+                .next = try lines.next(),
+            };
+        }
+        previous = line;
+    }
+    unreachable;
+}
 
-    if (down and bounds.end == content.len)
-        return cursor;
-
-    if (!down and bounds.start == 0)
-        return cursor;
-
-    const col = try displayWidth(
-        content[bounds.start..cursor],
-    );
-
-    const target = if (down)
-        getLineBounds(content, bounds.end + 1)
-    else
-        getLineBounds(content, bounds.start - 1);
-
-    const prefix = try truncate(
-        content[target.start..target.end], col,
-    );
-
-    return target.start + prefix.content.len;
+pub fn moveVertical(content: []const u8, offset: usize, down: bool, columns: usize) !usize {
+    const cursor = try visualCursor(content, offset, columns);
+    const target = (if (down) cursor.next else cursor.previous) orelse return @min(offset, content.len);
+    const prefix = try truncate(content[target.start..target.end], cursor.col);
+    const position = target.start + prefix.content.len;
+    // Stop on the target row even when its final character is short of the desired column.
+    return if (target.wraps and position == target.end) target.last else position;
 }
 
 pub fn codepointWidth(cp: u21) usize {
