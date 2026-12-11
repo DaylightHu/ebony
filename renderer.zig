@@ -85,6 +85,11 @@ const heavyBorder: Border = .{
     .bottom_left = 0x2517, .bottom_right = 0x251b,
     .horizontal = 0x2501, .vertical = 0x2503,
 };
+const inputBorder: Border = .{
+    .top_left = '+', .top_right = '+',
+    .bottom_left = '+', .bottom_right = '+',
+    .horizontal = '-', .vertical = '|',
+};
 
 const Foreground = enum(u1) { default, red };
 const CellKind = enum(u2) { single, wide, continuation };
@@ -478,11 +483,72 @@ fn drawTextFrame(target: TextFrame, ws: std.posix.winsize, frame: Frame) !Cursor
 }
 
 fn drawAgentPane(target: TextFrame, ws: std.posix.winsize, pane_col: i64, frame: Frame) !Cursor {
-    if (ws.row > 1) {
-        try target.putText(1, pane_col, "Agent");
-        try target.putText(1, pane_col + 7, frame.agent_model);
-        try drawContent(target, 2, ws.row, pane_col, @intCast(ws.col - pane_col + 1), frame.agent_message);
+    const pane_width: usize = @intCast(ws.col - pane_col + 1);
+    var lines: [3][]const u8 = undefined;
+    const box_height: u16 = lines.len + 2;
+    if (ws.row > box_height and pane_width >= 12) {
+        const top = ws.row - box_height + 1;
+        const box: Viewport = .{ .left = pane_col + 1, .right = @as(i64, ws.col) - 1, .top = top, .bottom = ws.row };
+        try drawContent(target, 1, @intCast(box.top), pane_col, pane_width, frame.agent_message);
+        drawHorizontal(target, box.top, box, box, inputBorder, true, .default);
+        drawHorizontal(target, box.bottom, box, box, inputBorder, false, .default);
+        for (0..lines.len) |line| {
+            const row = box.top + 1 + @as(i64, @intCast(line));
+            target.putGlyph(row, box.left, inputBorder.vertical, 1, .default);
+            target.putGlyph(row, box.right, inputBorder.vertical, 1, .default);
+        }
+
+        const label_width: i64 = @intCast(try text.displayWidth(frame.agent_model));
+        if (label_width > 0 and label_width + 4 <= box.right - box.left + 1) {
+            const label_col = box.left + @divTrunc(box.right - box.left + 1 - label_width, 2);
+            target.clear(box.top, label_col - 1, label_col + label_width);
+            try target.putText(box.top, label_col, frame.agent_model);
+        }
+
+        const input_row = box.top + 1;
+        const input_col = box.left + 4;
+        const input_width: usize = @intCast(box.right - input_col - 1);
+        try target.putText(input_row, box.left + 2, ">");
+
+        const question = frame.agent_question;
+        const view = try std.unicode.Utf8View.init(question);
+        var iter = view.iterator();
+        var line_start: usize = 0;
+        var line_count: usize = 0;
+        var line_width: usize = 0;
+        // Keep the last three wrapped lines. Each line boundary is a whole code point.
+        while (true) {
+            const byte_start = iter.i;
+            const cp = iter.nextCodepoint() orelse break;
+            const width = text.codepointWidth(cp);
+            if (line_width + width > input_width) {
+                lines[line_count % lines.len] = question[line_start..byte_start];
+                line_count += 1;
+                line_start = byte_start;
+                line_width = 0;
+            }
+            line_width += width;
+        }
+        lines[line_count % lines.len] = question[line_start..];
+        line_count += 1;
+        if (line_width == input_width) {
+            lines[line_count % lines.len] = "";
+            line_count += 1;
+            line_width = 0;
+        }
+        const visible_lines = @min(line_count, lines.len);
+        const first_line = line_count - visible_lines;
+        for (0..visible_lines) |line| {
+            const row = input_row + @as(i64, @intCast(line));
+            try target.putText(row, input_col, lines[(first_line + line) % lines.len]);
+        }
+        return .{
+            .position = .{ .x = input_col + @as(i64, @intCast(line_width)), .y = input_row + @as(i64, @intCast(visible_lines - 1)) },
+            .style = 6,
+        };
     }
+
+    try drawContent(target, 1, ws.row, pane_col, pane_width, frame.agent_message);
     const prompt: []const u8 = if (ws.col >= pane_col + 2) "> " else "";
     try target.putText(ws.row, pane_col, prompt);
     const input_col = pane_col + @as(i64, @intCast(prompt.len));
