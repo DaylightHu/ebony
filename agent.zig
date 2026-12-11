@@ -124,13 +124,17 @@ const explore_prompt =
     \\{"query":"short public search query, at most 128 Unicode characters"}
     \\{"tree":[{"parent":null,"title":"Proposed scope","sources":[]},
     \\         {"parent":1,"title":"Concrete task or question","sources":[1]}]}
-    \\The second form is an ordered list of up to 24 nodes. Parent is the one-based
-    \\index of an earlier node. Keep titles short and each title on a single line.
+    \\The tree has up to 24 nodes. The first node is the only root and has
+    \\"parent":null. For every other node, parent is the one-based position of an
+    \\earlier node in the tree array. Keep titles short and on a single line.
     \\Use source IDs from the supplied pages to support the technical claims in a
     \\branch. Mark gaps as questions to verify and distinguish proposed scope from
     \\facts. Do not invent URLs, IDs or facts. Request another search if a key gap
     \\can be resolved within the search budget. When the budget is exhausted, return
     \\the tree with the evidence you have. Do not write code.
+    \\If the search material contains a non-null repair, correct its previous_reply
+    \\using the given reason and node position. Return only the corrected tree
+    \\object, using the supplied source IDs.
 ;
 
 const Source = struct {
@@ -144,6 +148,11 @@ const TreeNode = struct {
     parent: ?usize,
     title: []const u8,
     sources: []const usize = &.{},
+};
+
+const TreeProblem = struct {
+    reason: []const u8,
+    node: ?usize = null,
 };
 
 fn snapshot(
@@ -235,11 +244,13 @@ fn explore(
 
     var sources: std.ArrayList(Source) = .empty;
     var queries: std.ArrayList([]const u8) = .empty;
+    var repair: ?struct { previous_reply: []const u8, problem: TreeProblem } = null;
     while (true) {
         const evidence = try std.json.Stringify.valueAlloc(temp, .{
             .sources = sources.items,
             .queries_already_run = queries.items,
-            .searches_remaining = max_searches - queries.items.len,
+            .searches_remaining = if (repair != null) 0 else max_searches - queries.items.len,
+            .repair = repair,
         }, .{});
         const user_content = try std.fmt.allocPrint(temp, "Task (json):\n{s}\nSearch material (json):\n{s}", .{ context, evidence });
         const chat_payload = try std.json.Stringify.valueAlloc(temp, .{
@@ -261,13 +272,29 @@ fn explore(
         if (chat.choices.len == 0) return error.EmptyModelResponse;
         const content = chat.choices[0].message.content orelse return error.EmptyModelResponse;
         if (std.mem.trim(u8, content, " \t\r\n").len == 0) return error.EmptyModelResponse;
-        const reply = std.json.parseFromSliceLeaky(ExploreReply, temp, content, .{}) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => return error.InvalidExploreResponse,
+        const reply = std.json.parseFromSliceLeaky(ExploreReply, temp, content, .{}) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            if (repair != null) return allocator.dupe(u8, "Explore could not read the corrected tree JSON.");
+            if (sources.items.len == 0) return error.InvalidExploreResponse;
+            repair = .{
+                .previous_reply = content,
+                .problem = .{ .reason = "The reply does not match the Explore JSON format." },
+            };
+            continue;
         };
+        if (repair != null and (reply.tree == null or reply.query != null))
+            return allocator.dupe(u8, "Explore expected a corrected tree in the model reply.");
         if (reply.tree) |tree| {
             if (reply.query != null) return error.InvalidExploreResponse;
             if (sources.items.len == 0) return error.NoExploreSources;
+            if (validateTree(tree, sources.items.len)) |problem| {
+                if (repair != null) {
+                    if (problem.node) |node| return std.fmt.allocPrint(allocator, "Explore received an invalid tree after retry.\nNode {d}: {s}", .{ node, problem.reason });
+                    return std.fmt.allocPrint(allocator, "Explore received an invalid tree after retry.\n{s}", .{problem.reason});
+                }
+                repair = .{ .previous_reply = content, .problem = problem };
+                continue;
+            }
             return renderTree(allocator, tree, sources.items);
         }
         const query = std.mem.trim(u8, reply.query orelse return error.InvalidExploreResponse, " \t\r\n");
@@ -346,22 +373,35 @@ fn utf8Prefix(bytes: []const u8, limit: usize) []const u8 {
     return bytes[0..end];
 }
 
-fn renderTree(allocator: std.mem.Allocator, nodes: []const TreeNode, sources: []const Source) ![]u8 {
-    if (nodes.len == 0 or nodes.len > max_tree_nodes or nodes[0].parent != null) return error.InvalidExploreTree;
-    var used: [max_searches * results_per_search]bool = @splat(false);
+fn validateTree(nodes: []const TreeNode, source_count: usize) ?TreeProblem {
+    if (nodes.len == 0) return .{ .reason = "The tree is empty." };
+    if (nodes.len > max_tree_nodes) return .{ .reason = "The tree exceeds the node limit." };
+    if (nodes[0].parent != null) return .{ .node = 1, .reason = "The root must have parent set to null." };
+    var has_citation = false;
     for (nodes, 0..) |node, index| {
         if (index > 0) {
-            const parent = node.parent orelse return error.InvalidExploreTree;
-            if (parent == 0 or parent > index) return error.InvalidExploreTree;
+            const parent = node.parent orelse return .{ .node = index + 1, .reason = "Only the root may have a null parent." };
+            if (parent == 0 or parent > index)
+                return .{ .node = index + 1, .reason = "The parent must be the one-based position of an earlier node." };
         }
-        if (std.mem.trim(u8, node.title, " \t\r\n").len == 0 or
-            std.mem.findAny(u8, node.title, "\r\n") != null) return error.InvalidExploreTree;
+        if (std.mem.trim(u8, node.title, " \t\r\n").len == 0)
+            return .{ .node = index + 1, .reason = "The title is empty." };
+        if (std.mem.findAny(u8, node.title, "\r\n") != null)
+            return .{ .node = index + 1, .reason = "The title contains a line break." };
         for (node.sources) |id| {
-            if (id == 0 or id > sources.len) return error.InvalidExploreSource;
-            used[id - 1] = true;
+            if (id == 0 or id > source_count)
+                return .{ .node = index + 1, .reason = "A citation refers to a source outside the supplied list." };
+            has_citation = true;
         }
     }
-    if (std.mem.findScalar(bool, &used, true) == null) return error.UncitedExploreTree;
+    return if (has_citation) null else .{ .reason = "The tree must cite at least one supplied source." };
+}
+
+fn renderTree(allocator: std.mem.Allocator, nodes: []const TreeNode, sources: []const Source) ![]u8 {
+    var used: [max_searches * results_per_search]bool = @splat(false);
+    for (nodes) |node| {
+        for (node.sources) |id| used[id - 1] = true;
+    }
 
     var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
