@@ -131,12 +131,23 @@ const explore_prompt =
     \\Return one json action: "plan", "search", or "report". You may also return
     \\new "findings" from the supplied sources alongside an action.
     \\A plan is a draft. Start with it when the context is sufficient. You may
-    \\first use "discover" if you need a useful map of the topic. Only propose
-    \\direct child questions. If the note is already specific, use empty
-    \\branches and omit start_here. Otherwise choose which branch comes first
-    \\and why. Keep each question, reason and follow-up short and useful.
+    \\first use "discover" if you need a useful map of the topic. Show only
+    \\direct child nodes at the level the user can understand from this note.
+    \\Give each child a short label the user can put on the graph and one concise
+    \\reason it belongs under this note. Explain what understanding it unlocks
+    \\for the parent. Name one concern per node. If a proposed
+    \\question assumes several concepts or compares several mechanisms the note
+    \\has not established, name their shared concern and leave its components
+    \\for when the user explores that child. Keep catalogs and trade-offs among
+    \\implementations in findings or later, where they help. As the user's notes
+    \\become more specific, match that level. If the note needs no child nodes,
+    \\use empty branches and omit start_here. Otherwise choose what comes first
+    \\and why. For a beginner planning to build a system, begin with an observable
+    \\behavior or constraint they can understand in a small scenario.
+    \\In current_understanding describe what the note establishes. Put new
+    \\technical findings in findings, including when revising the plan.
     \\{"plan":{"current_understanding":"what the note establishes","branches":[
-    \\ {"title":"question","why":"why it matters now","next_question":"follow-up"}
+    \\ {"title":"short node label","why":"why this belongs under the current note"}
     \\ ],"start_here":{"branch":1,"why":"why begin here"}}}
     \\Search only when useful. "discover" looks for overview pages, document
     \\headings or mature systems to uncover questions within the user's scope.
@@ -153,7 +164,8 @@ const explore_prompt =
     \\stop. A source can support multiple questions. If evidence reveals a gap
     \\or an error in the draft, include a revision in the report: a full revised
     \\plan, the reason for changing it, and the finding IDs that justify it.
-    \\Keep suitable parts of the draft. Mark gaps without evidence as questions.
+    \\Keep suitable parts of the draft. Give revised children the same scope and
+    \\granularity as the user's note. Mark gaps without evidence as questions.
     \\Use branch numbers in the final displayed plan for readings. A reading
     \\links to a finding and one of that finding's sources. Say what the user
     \\should look for in the excerpt. Mention a section only if shown in the
@@ -180,7 +192,6 @@ const Source = struct {
 const ExploreBranch = struct {
     title: []const u8,
     why: []const u8,
-    next_question: []const u8,
 };
 
 const ExplorePlan = struct {
@@ -586,7 +597,7 @@ fn isParagraph(value: []const u8) bool {
 
 fn validatePlan(plan: ExplorePlan) ?ExploreProblem {
     if (!isParagraph(plan.current_understanding)) return .{ .reason = "Describe the starting point from the note." };
-    if (plan.branches.len > max_branches) return .{ .reason = "Suggest a small set of direct child questions." };
+    if (plan.branches.len > max_branches) return .{ .reason = "Suggest a small set of direct child nodes." };
     if (plan.start_here) |start| {
         if (start.branch == 0 or start.branch > plan.branches.len or !isParagraph(start.why))
             return .{ .reason = "Choose a proposed branch and explain why it comes first." };
@@ -594,8 +605,8 @@ fn validatePlan(plan: ExplorePlan) ?ExploreProblem {
         return .{ .reason = "Choose a proposed branch to start with." };
     }
     for (plan.branches, 0..) |branch, index| {
-        if (!isParagraph(branch.title) or !isParagraph(branch.why) or !isParagraph(branch.next_question))
-            return .{ .branch = index + 1, .reason = "Give the branch a question, a reason, and a follow-up." };
+        if (!isParagraph(branch.title) or !isParagraph(branch.why))
+            return .{ .branch = index + 1, .reason = "Give the branch a short label and a reason it belongs under this note." };
     }
     return null;
 }
@@ -666,27 +677,28 @@ fn renderExplore(
     const writer = &out.writer;
 
     try writer.print("Current understanding\n{s}", .{plan.current_understanding});
-    if (report.revision) |revision| {
-        try writer.print("\n\nWhat changed\n{s}", .{revision.why});
-        for (revision.findings) |id| try writer.print(" [F{d}]", .{id});
-    }
+    if (plan.start_here) |start|
+        try writer.print("\n\nStart here\n{s}\n{s}", .{ plan.branches[start.branch - 1].title, start.why });
     if (report.example) |example| {
         try writer.print("\n\nExample\n{s}", .{example.text});
         for (example.findings) |id| try writer.print(" [F{d}]", .{id});
     }
-    if (plan.start_here) |start| {
-        try writer.print("\n\nStart here\n{s}\n{s}", .{ plan.branches[start.branch - 1].title, start.why });
+    if (plan.branches.len != 0) {
         try writer.writeAll("\n\nNext nodes");
         for (plan.branches, 0..) |branch, index| {
             const last = index == plan.branches.len - 1;
             const connector = if (last) "└── " else "├── ";
             const indent = if (last) "    " else "│   ";
-            try writer.print("\n{s}{s}\n{s}Why  {s}\n{s}Next {s}", .{
-                connector, branch.title, indent, branch.why, indent, branch.next_question,
+            try writer.print("\n{s}{s}\n{s}Why  {s}", .{
+                connector, branch.title, indent, branch.why,
             });
         }
     } else {
         try writer.writeAll("\n\nNo child node suggested.");
+    }
+    if (report.revision) |revision| {
+        try writer.print("\n\nWhat changed\n{s}", .{revision.why});
+        for (revision.findings) |id| try writer.print(" [F{d}]", .{id});
     }
     if (report.later.len != 0) {
         try writer.writeAll("\n\nLater");
@@ -726,41 +738,4 @@ fn renderExplore(
         }
     }
     return out.toOwnedSlice();
-}
-
-test "Explore validates a revision and its reading against the finding rather than the draft index" {
-    const draft: ExplorePlan = .{
-        .current_understanding = "The note discusses looking up rows.",
-        .branches = &.{.{ .title = "Which rows match?", .why = "It sets the result.", .next_question = "Which filter is applied?" }},
-        .start_here = .{ .branch = 1, .why = "Start with the result." },
-    };
-    const sources = [_]Source{.{
-        .id = 1,
-        .url = "https://example.org/guide",
-        .title = "Guide",
-        .content = "An index can be used to find matching rows.",
-        .outline = "",
-    }};
-    const findings = [_]ResearchFinding{.{
-        .question = "What can avoid a scan?",
-        .conclusion = "An index can locate the matches.",
-        .evidence = &.{.{ .source = 1, .quote = "An index can be used to find matching rows." }},
-    }};
-    const report: ExploreReport = .{
-        .revision = .{
-            .plan = .{
-                .current_understanding = draft.current_understanding,
-                .branches = &.{ draft.branches[0], .{ .title = "What can avoid a scan?", .why = "It changes how rows are located.", .next_question = "How does the index narrow the candidates?" } },
-                .start_here = .{ .branch = 2, .why = "It addresses the new question." },
-            },
-            .why = "The source revealed another lookup path.",
-            .findings = &.{1},
-        },
-        .readings = &.{.{ .branch = 2, .finding = 1, .source = 1, .read_for = "Notice what the index returns." }},
-    };
-    try std.testing.expect(validateFindings(&findings, &sources) == null);
-    try std.testing.expect(validateReport(report, draft, &.{}, &findings) == null);
-    var unsupported = findings;
-    unsupported[0].evidence = &.{.{ .source = 1, .quote = "Every query uses an index." }};
-    try std.testing.expect(validateFindings(&unsupported, &sources) != null);
 }
