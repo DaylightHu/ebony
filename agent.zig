@@ -38,6 +38,7 @@ pub const Config = struct {
         models: []const []const u8 = &.{},
         max_output_tokens: u32 = default_max_output_tokens,
         model_output_limits: std.json.ArrayHashMap(u32) = .{},
+        trace: bool = false,
     } = .{},
     websearch: struct {
         provider: ?[]const u8 = null,
@@ -378,6 +379,8 @@ fn explore(
     const response_buffer = try temp.alloc(u8, 2 * 1024 * 1024);
 
     const ChatResponse = struct {
+        id: std.json.Value = .null,
+        usage: std.json.Value = .null,
         choices: []const struct {
             message: struct { content: ?[]const u8 = null },
             finish_reason: ?[]const u8 = null,
@@ -401,7 +404,7 @@ fn explore(
     var fetched_urls: std.StringHashMapUnmanaged(ReadOutcome) = .empty;
     var fetch_stop: ?[]const u8 = null;
     var repair: ?struct { previous_reply: []const u8, problem: ExploreProblem } = null;
-    for (0..max_model_turns) |_| {
+    for (1..max_model_turns + 1) |round| {
         const required_action: ?enum { plan, discover } =
             if (config.websearch.provider != null and draft == null)
                 .plan
@@ -433,15 +436,26 @@ fn explore(
             .stream = false,
             .max_tokens = max_tokens,
         }, .{});
-        const chat_body = postJson(&client, chat_uri, model.bearer, chat_payload, response_buffer) catch |err| {
+        const chat_start = std.Io.Clock.awake.now(io);
+        const chat_body = postJson(&client, chat_uri, model.bearer, chat_payload, response_buffer, null) catch |err| {
             if (err == error.Canceled or err == error.OutOfMemory) return err;
             const plan = draft orelse return err;
             const reason = try std.fmt.allocPrint(temp, "Could not finish the model reply ({s}); showing the draft and collected findings.", .{@errorName(err)});
             return renderExplore(allocator, plan, .{}, sources.items, findings.items, research.items, search_id, reason);
         };
+        const chat_ms = chat_start.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
         const chat = try std.json.parseFromSliceLeaky(ChatResponse, temp, chat_body, .{
             .ignore_unknown_fields = true,
             .allocate = .alloc_always,
+        });
+        if (config.agent.trace) traceEvent(io, .{
+            .event = "chat_response",
+            .round = round,
+            .request_id = if (chat.id == .string) chat.id.string else null,
+            .finish_reason = if (chat.choices.len > 0) chat.choices[0].finish_reason else null,
+            .max_tokens = max_tokens,
+            .usage = chat.usage,
+            .elapsed_ms = chat_ms,
         });
         if (chat.choices.len == 0) return error.EmptyModelResponse;
         if (std.mem.eql(u8, chat.choices[0].finish_reason orelse "", "length")) {
@@ -506,6 +520,16 @@ fn explore(
                 }
             }
         }
+        if (config.agent.trace) traceEvent(io, .{
+            .event = "chat_action",
+            .round = round,
+            .plan = reply.plan != null,
+            .search = reply.search,
+            .read = reply.read,
+            .report = reply.report != null,
+            .findings = reply.findings.len,
+            .problem = problem,
+        });
         if (problem) |issue| {
             if (repair != null) {
                 const summary = if (draft != null)
@@ -540,7 +564,7 @@ fn explore(
                 .count = candidates_per_search,
                 .need_content = false,
             }, .{});
-            const search_body = postJson(&client, search_uri, web.?.bearer, search_payload, response_buffer) catch |err| {
+            const search_body = postJson(&client, search_uri, web.?.bearer, search_payload, response_buffer, null) catch |err| {
                 if (err == error.Canceled or err == error.OutOfMemory) return err;
                 search_stop = try std.fmt.allocPrint(temp, "Search failed ({s}).", .{@errorName(err)});
                 continue;
@@ -568,6 +592,14 @@ fn explore(
             const turn = &research.items[research.items.len - 1];
             turn.returned = search.results.len;
             turn.candidates = candidates.items[first..];
+            if (config.agent.trace) traceEvent(io, .{
+                .event = "search_results",
+                .round = round,
+                .provider = search_id,
+                .query = lookup.query,
+                .returned = turn.returned,
+                .candidates = turn.candidates,
+            });
             continue;
         }
 
@@ -595,15 +627,19 @@ fn explore(
                 continue;
             }
 
+            const fetch_payload = try std.json.Stringify.valueAlloc(temp, .{ .url = url }, .{});
+            const fetch_start = std.Io.Clock.awake.now(io);
+            var fetch_response: HttpResponse = .{};
+            const fetched_result = postJson(&client, fetch_uri, web.?.bearer, fetch_payload, response_buffer, if (config.agent.trace) &fetch_response else null);
+            const fetch_ms = fetch_start.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
             const outcome: ReadOutcome = read: {
-                const fetch_payload = try std.json.Stringify.valueAlloc(temp, .{ .url = url }, .{});
-                const fetched_body = postJson(&client, fetch_uri, web.?.bearer, fetch_payload, response_buffer) catch |err| {
+                const fetched_body = fetched_result catch |err| {
                     switch (err) {
                         error.Canceled, error.OutOfMemory => return err,
                         error.ApiKeyRejected, error.InsufficientApiBalance, error.ApiRateLimited => fetch_stop = @errorName(err),
                         else => {},
                     }
-                    break :read .{ .failed = @errorName(err) };
+                    break :read .{ .failed = if (err == error.ApiEndpointNotFound) "HTTP 404" else @errorName(err) };
                 };
                 const fetched = std.json.parseFromSliceLeaky(FetchedPage, temp, fetched_body, .{
                     .ignore_unknown_fields = true,
@@ -625,6 +661,23 @@ fn explore(
                 });
                 break :read .{ .fetched = sources.items.len };
             };
+            if (config.agent.trace) {
+                const ApiError = struct { @"error": ?struct { message: ?[]const u8 = null } = null };
+                const api_error = std.json.parseFromSliceLeaky(ApiError, temp, fetch_response.error_body, .{
+                    .ignore_unknown_fields = true,
+                }) catch ApiError{};
+                traceEvent(io, .{
+                    .event = "fetch",
+                    .round = round,
+                    .candidate_id = id,
+                    .provider = search_id,
+                    .url = url,
+                    .http_status = if (fetch_response.status) |status| @backingInt(status) else null,
+                    .error_message = if (api_error.@"error") |detail| detail.message else null,
+                    .elapsed_ms = fetch_ms,
+                    .outcome = outcome,
+                });
+            }
             try fetched_urls.put(temp, url, outcome);
             candidate.read = outcome;
         }
@@ -633,12 +686,28 @@ fn explore(
     return allocator.dupe(u8, "Explore reached its turn limit before producing a draft.");
 }
 
+fn traceEvent(io: std.Io, event: anytype) void {
+    var buffer: [4096]u8 = undefined;
+    const stderr = io.lockStderr(&buffer, null) catch return;
+    defer io.unlockStderr();
+    const writer = &stderr.file_writer.interface;
+    std.json.Stringify.value(event, .{}, writer) catch return;
+    writer.writeByte('\n') catch return;
+    writer.flush() catch {};
+}
+
+const HttpResponse = struct {
+    status: ?std.http.Status = null,
+    error_body: []const u8 = "",
+};
+
 fn postJson(
     client: *std.http.Client,
     uri: std.Uri,
     bearer: []const u8,
     payload: []const u8,
     response_buffer: []u8,
+    trace_response: ?*HttpResponse,
 ) ![]const u8 {
     var body = std.Io.Writer.fixed(response_buffer);
     const response = try client.fetch(.{
@@ -652,6 +721,10 @@ fn postJson(
         },
         .response_writer = &body,
     });
+    if (trace_response) |metadata| {
+        metadata.status = response.status;
+        if (response.status != .ok) metadata.error_body = body.buffered();
+    }
     switch (response.status) {
         .ok => return body.buffered(),
         .unauthorized => return error.ApiKeyRejected,
