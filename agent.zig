@@ -36,6 +36,8 @@ pub const Config = struct {
         level: u8 = 0,
         model: []const u8 = "",
         models: []const []const u8 = &.{},
+        max_output_tokens: u32 = default_max_output_tokens,
+        model_output_limits: std.json.ArrayHashMap(u32) = .{},
     } = .{},
     websearch: struct {
         provider: ?[]const u8 = null,
@@ -149,7 +151,7 @@ const max_fetches = max_searches * max_reads_per_action;
 const max_branches = 24;
 const max_source_bytes = 8 * 1024;
 const max_context_bytes = 8 * 1024;
-const explore_output_tokens = 8 * 1024;
+const default_max_output_tokens = 32_000;
 // Allow separate turns for a draft, report, each search, and each fetch, with repairs.
 const max_model_turns = 2 * (2 + max_searches + max_fetches);
 
@@ -348,6 +350,11 @@ fn explore(
     const provider_id = selected[0..slash];
     const model_id = selected[slash + 1 ..];
     if (provider_id.len == 0 or model_id.len == 0) return error.ExpectedProviderAndModel;
+    const output_limit = config.agent.max_output_tokens;
+    if (output_limit == 0) return error.InvalidOutputTokenLimit;
+    const model_output_limit = config.agent.model_output_limits.map.get(selected) orelse 0;
+    const max_tokens = if (model_output_limit == 0) output_limit else @min(output_limit, model_output_limit);
+
     const model = try ProviderConnection.init(temp, config, provider_id);
     const chat_uri = try std.Uri.parse(try std.fmt.allocPrint(temp, "{s}/chat/completions", .{model.base}));
     const search_id = config.websearch.provider orelse provider_id;
@@ -424,7 +431,7 @@ fn explore(
             .response_format = .{ .type = "json_object" },
             .thinking = .{ .type = "enabled" },
             .stream = false,
-            .max_tokens = explore_output_tokens,
+            .max_tokens = max_tokens,
         }, .{});
         const chat_body = postJson(&client, chat_uri, model.bearer, chat_payload, response_buffer) catch |err| {
             if (err == error.Canceled or err == error.OutOfMemory) return err;
