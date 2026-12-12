@@ -1,4 +1,5 @@
 const std = @import("std");
+const ReplyLink = @import("agent.zig").Reply.Link;
 const graph = @import("graph.zig");
 const graphics = @import("graphics.zig");
 const mode = @import("mode.zig");
@@ -98,8 +99,7 @@ const inputBorder: Border = .{
 
 const Foreground = enum(u1) { default, red };
 const CellKind = enum(u2) { single, wide, continuation };
-const LinkIndex = u4;
-const ReplyLink = struct { offset: usize, url: []const u8 };
+const LinkIndex = u8;
 const Cell = packed struct {
     glyph: u21 = ' ',
     kind: CellKind = .single,
@@ -168,6 +168,7 @@ pub const Frame = struct {
     agent_question: []const u8 = "",
     agent_model: []const u8 = "",
     agent_message: []const u8 = "",
+    agent_reply_links: []const ReplyLink = &.{},
     agent_reply_scroll: usize = 0,
     agent_reply_revision: u64 = 0,
 };
@@ -232,9 +233,7 @@ pub const RenderState = struct {
         const count = @as(usize, ws.row) * ws.col;
         try self.next.resize(self.allocator, count);
         @memset(self.next.items, .{});
-        var links: [std.math.maxInt(LinkIndex)]ReplyLink = undefined;
-        const reply_links = if (frame.current_mode == .agent) replyLinks(frame.agent_message, &links) else &.{};
-        const next: TextFrame = .{ .cells = self.next.items, .cols = ws.col, .reply_links = reply_links };
+        const next: TextFrame = .{ .cells = self.next.items, .cols = ws.col, .reply_links = frame.agent_reply_links };
         if (frame.current_mode == .graph) self.editor_top = 0;
         const cursor: ?Cursor = if (count != 0) try drawTextFrame(next, ws, frame, &self.editor_top) else null;
 
@@ -621,27 +620,6 @@ fn drawAgentPane(target: TextFrame, ws: std.posix.winsize, pane_col: i64, frame:
     return .{ .position = .{ .x = input_col + @as(i64, @intCast(width - skip)), .y = ws.row }, .style = 6 };
 }
 
-fn replyLinks(reply: []const u8, buffer: []ReplyLink) []const ReplyLink {
-    const label = "\n\nSources\n";
-    const start = (std.mem.lastIndexOf(u8, reply, label) orelse return &.{}) + label.len;
-    var lines = std.mem.splitScalar(u8, reply[start..], '\n');
-    var offset = start;
-    var count: usize = 0;
-    lines: while (lines.next()) |line| : (offset += line.len + 1) {
-        if (!std.mem.startsWith(u8, line, "    ")) continue;
-        const url = line[4..];
-        if (!std.ascii.startsWithIgnoreCase(url, "https://") and !std.ascii.startsWithIgnoreCase(url, "http://")) continue;
-        // OSC 8 targets must not contain terminal control characters.
-        for (url) |byte| {
-            if (byte < 0x21 or byte > 0x7e) continue :lines;
-        }
-        if (count == buffer.len) break;
-        buffer[count] = .{ .offset = offset + 4, .url = url };
-        count += 1;
-    }
-    return buffer[0..count];
-}
-
 fn drawContent(frame: TextFrame, first_row: u16, rows: u16, col: i64, max_width: usize, description: []const u8, scroll: usize, links: []const ReplyLink) !void {
     if (first_row >= rows or max_width == 0 or description.len == 0) return;
     var lines = text.VisualLines.init(description, max_width);
@@ -653,10 +631,10 @@ fn drawContent(frame: TextFrame, first_row: u16, rows: u16, col: i64, max_width:
         const line = (try lines.next()) orelse break;
         try frame.putText(row, col, description[line.start..line.end]);
         for (links, 0..) |link, index| {
-            if (line.end <= link.offset or line.start >= link.offset + link.url.len) continue;
-            const start = @max(line.start, link.offset);
+            if (line.end <= link.start or line.start >= link.end) continue;
+            const start = @max(line.start, link.start);
             const skip = try text.displayWidth(description[line.start..start]);
-            const end = @min(line.end, link.offset + link.url.len);
+            const end = @min(line.end, link.end);
             const width = @min(max_width -| skip, try text.displayWidth(description[start..end]));
             const first = @as(usize, @intCast(col - 1)) + skip;
             for (frame.row(row)[first..][0..width]) |*cell| cell.link = @intCast(index + 1);
@@ -667,7 +645,10 @@ fn drawContent(frame: TextFrame, first_row: u16, rows: u16, col: i64, max_width:
 
 test "an Agent source keeps one hyperlink target across wrapped rows" {
     const ws: std.posix.winsize = .{ .row = 12, .col = 36, .xpixel = 0, .ypixel = 0 };
-    const url = "https://example.org/documentation/guide/collective-operations.html";
+    const before_link = "Tree\n\nReferences\n[1] Read — Guide\n    ";
+    const host = "documentation-and-reference-library.example.org";
+    const url = "https://" ++ host ++ "/guide/collective-operations.html";
+    const label = host ++ " ↗";
     var display = RenderState.init(std.testing.allocator, false);
     defer display.deinit();
     var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
@@ -676,7 +657,8 @@ test "an Agent source keeps one hyperlink target across wrapped rows" {
     try display.present(&output.writer, ws, .{
         .nodes = &.{},
         .current_mode = .agent,
-        .agent_message = "Tree\n\nSources\n[1] Documentation\n    " ++ url,
+        .agent_message = before_link ++ label,
+        .agent_reply_links = &.{.{ .start = before_link.len, .end = before_link.len + label.len, .url = url }},
     });
 
     const rendered: TextFrame = .{ .cells = display.previous.items, .cols = ws.col };
