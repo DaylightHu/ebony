@@ -214,7 +214,7 @@ fn processKeyPress(
                 '\r' => agentState.submit(io, allocator, activeNode.* orelse return false, nodes.items),
                 '\n', 0x0b, 0x04, 0x15 => { // Ctrl+J / Ctrl+K, with Ctrl+D / Ctrl+U as aliases.
                     const reply = agentState.result orelse return false;
-                    const limit = try renderer.agentReplyLimit(ws, reply);
+                    const limit = try renderer.agentReplyLimit(ws, reply.text);
                     const top = @min(agentState.reply_scroll, limit);
                     agentState.reply_scroll = if (key == '\n' or key == 0x04) @min(top + 1, limit) else top -| 1;
                 },
@@ -312,6 +312,7 @@ pub fn main(init: std.process.Init) !void {
             if (activeNode) |node| view.keepVisible(node.pos, ws.col / 2, ws.row);
         }
 
+        const reply = if (agentState.message.len == 0) agentState.result else null;
         try display.present(&writer.interface, ws, .{
             .nodes = nodes.items,
             .current_mode = currentMode,
@@ -323,7 +324,8 @@ pub fn main(init: std.process.Init) !void {
             .geometry_revision = geometry.value,
             .agent_question = agentState.question.items,
             .agent_model = if (agentState.config) |config| config.agent.model else |_| "",
-            .agent_message = if (agentState.message.len > 0) agentState.message else agentState.result orelse "",
+            .agent_message = if (reply) |result| result.text else agentState.message,
+            .agent_reply_links = if (reply) |result| result.links else &.{},
             .agent_reply_scroll = agentState.reply_scroll,
             .agent_reply_revision = agentState.reply_revision,
         });

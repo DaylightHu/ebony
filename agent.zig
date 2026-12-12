@@ -71,14 +71,27 @@ pub fn loadConfig(io: std.Io, arena: std.mem.Allocator, env: *const std.process.
     return config;
 }
 
+pub const Reply = struct {
+    pub const Link = struct { start: usize, end: usize, url: []const u8 };
+
+    text: []u8,
+    links: []Link = &.{},
+
+    fn deinit(self: Reply, allocator: std.mem.Allocator) void {
+        for (self.links) |link| allocator.free(link.url);
+        allocator.free(self.links);
+        allocator.free(self.text);
+    }
+};
+
 pub const State = struct {
     config: anyerror!Config,
     environ: *const std.process.Environ.Map,
     question: std.ArrayList(u8) = .empty,
     message: []const u8 = "",
-    result: ?[]u8 = null,
+    result: ?Reply = null,
     pending: ?struct {
-        future: std.Io.Future(anyerror![]u8),
+        future: std.Io.Future(anyerror!Reply),
         context: []u8,
     } = null,
     reply_scroll: usize = 0,
@@ -124,7 +137,7 @@ pub const State = struct {
         allocator.free(pending.context);
         self.pending = null;
         self.reply_revision +%= 1;
-        if (self.result) |previous| allocator.free(previous);
+        if (self.result) |previous| previous.deinit(allocator);
         self.result = null;
         if (result) |reply| {
             self.result = reply;
@@ -140,11 +153,11 @@ pub const State = struct {
 
     pub fn clear(self: *State, io: std.Io, allocator: std.mem.Allocator) void {
         if (self.pending) |*pending| {
-            if (pending.future.cancel(io)) |reply| allocator.free(reply) else |_| {}
+            if (pending.future.cancel(io)) |reply| reply.deinit(allocator) else |_| {}
             allocator.free(pending.context);
             self.pending = null;
         }
-        if (self.result) |reply| allocator.free(reply);
+        if (self.result) |reply| reply.deinit(allocator);
         self.result = null;
         self.message = "";
         self.question.clearRetainingCapacity();
@@ -348,7 +361,7 @@ fn explore(
     environ: *const std.process.Environ.Map,
     context: []const u8,
     finished: *std.Io.Event,
-) anyerror![]u8 {
+) anyerror!Reply {
     defer finished.set(io);
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -389,6 +402,15 @@ fn explore(
         if (err == error.OutOfMemory) return err;
         fetch_stop = try std.fmt.allocPrint(temp, "Could not configure web fetch ({s}).", .{@errorName(err)});
         break :blk null;
+    };
+    defer if (config.agent.trace and (search_stop != null or fetch_stop != null)) {
+        traceEvent(io, .{
+            .event = "research_stop",
+            .search_provider = search_id,
+            .fetch_provider = config.webfetch.provider,
+            .search_stop = search_stop,
+            .fetch_stop = fetch_stop,
+        });
     };
     var client: std.http.Client = .{ .allocator = allocator, .io = io };
     defer client.deinit();
@@ -450,9 +472,9 @@ fn explore(
         const chat_start = std.Io.Clock.awake.now(io);
         const chat_body = postJson(&client, chat_uri, model.bearer, chat_payload, response_buffer, null) catch |err| {
             if (err == error.Canceled or err == error.OutOfMemory) return err;
+            if (config.agent.trace) traceEvent(io, .{ .event = "chat_error", .round = round, .reason = @errorName(err) });
             const plan = draft orelse return err;
-            const reason = try std.fmt.allocPrint(temp, "Could not finish the model reply ({s}); showing the draft and collected findings.", .{@errorName(err)});
-            return renderExplore(allocator, plan, .{}, sources.items, findings.items, research.items, config.webfetch.provider, fetch_stop, search_id, reason);
+            return renderExplore(allocator, plan, .{}, sources.items, findings.items, candidates.items, "The model reply could not be completed. Showing the draft and collected findings.");
         };
         const chat_ms = chat_start.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
         const chat = try std.json.parseFromSliceLeaky(ChatResponse, temp, chat_body, .{
@@ -470,7 +492,7 @@ fn explore(
         });
         if (chat.choices.len == 0) return error.EmptyModelResponse;
         if (std.mem.eql(u8, chat.choices[0].finish_reason orelse "", "length")) {
-            if (draft) |plan| return renderExplore(allocator, plan, .{}, sources.items, findings.items, research.items, config.webfetch.provider, fetch_stop, search_id, "The model reached its output limit; showing the draft and collected findings.");
+            if (draft) |plan| return renderExplore(allocator, plan, .{}, sources.items, findings.items, candidates.items, "The model reached its output limit. Showing the draft and collected findings.");
             return error.ExploreResponseTruncated;
         }
         const content = chat.choices[0].message.content orelse "";
@@ -547,12 +569,8 @@ fn explore(
                     "Showing the draft. The model reply failed validation after retry."
                 else
                     "The model reply failed validation after retry.";
-                const message = if (issue.branch) |branch|
-                    try std.fmt.allocPrint(temp, "{s} Branch {d}: {s}", .{ summary, branch, issue.reason })
-                else
-                    try std.fmt.allocPrint(temp, "{s} {s}", .{ summary, issue.reason });
-                if (draft) |plan| return renderExplore(allocator, plan, .{}, sources.items, findings.items, research.items, config.webfetch.provider, fetch_stop, search_id, message);
-                return allocator.dupe(u8, message);
+                if (draft) |plan| return renderExplore(allocator, plan, .{}, sources.items, findings.items, candidates.items, summary);
+                return .{ .text = try allocator.dupe(u8, summary) };
             }
             repair = .{ .previous_reply = content, .problem = issue };
             continue;
@@ -565,7 +583,7 @@ fn explore(
             continue;
         }
         if (reply.report) |report|
-            return renderExplore(allocator, draft.?, report, sources.items, findings.items, research.items, config.webfetch.provider, fetch_stop, search_id, search_stop);
+            return renderExplore(allocator, draft.?, report, sources.items, findings.items, candidates.items, null);
 
         if (reply.search) |lookup| {
             try research.append(temp, .{ .search = lookup });
@@ -584,6 +602,7 @@ fn explore(
                 .allocate = .alloc_always,
             }) catch |err| {
                 if (err == error.OutOfMemory) return err;
+                if (config.agent.trace) traceEvent(io, .{ .event = "search_error", .round = round, .reason = @errorName(err) });
                 search_stop = "The search service returned an invalid response.";
                 continue;
             };
@@ -627,12 +646,18 @@ fn explore(
                 };
                 continue;
             }
-            if (fetch_stop) |reason| {
+            const budget_reason: ?[]const u8 = if (fetched_urls.count() == max_fetches) "FetchBudgetReached" else null;
+            const skip_reason = fetch_stop orelse budget_reason;
+            if (skip_reason) |reason| {
                 candidate.read = .{ .skipped = reason };
-                continue;
-            }
-            if (fetched_urls.count() == max_fetches) {
-                candidate.read = .{ .skipped = "FetchBudgetReached" };
+                if (config.agent.trace) traceEvent(io, .{
+                    .event = "fetch_skipped",
+                    .round = round,
+                    .candidate_id = id,
+                    .provider = config.webfetch.provider,
+                    .url = url,
+                    .reason = reason,
+                });
                 continue;
             }
 
@@ -688,8 +713,8 @@ fn explore(
             candidate.read = outcome;
         }
     }
-    if (draft) |plan| return renderExplore(allocator, plan, .{}, sources.items, findings.items, research.items, config.webfetch.provider, fetch_stop, search_id, "Explore reached its turn limit; showing the draft and collected findings.");
-    return allocator.dupe(u8, "Explore reached its turn limit before producing a draft.");
+    if (draft) |plan| return renderExplore(allocator, plan, .{}, sources.items, findings.items, candidates.items, "Explore reached its turn limit. Showing the draft and collected findings.");
+    return .{ .text = try allocator.dupe(u8, "Explore reached its turn limit before producing a draft.") };
 }
 
 fn toolUri(allocator: std.mem.Allocator, connection: ProviderConnection, tool: []const u8) !std.Uri {
@@ -1029,16 +1054,17 @@ fn renderExplore(
     report: ExploreReport,
     sources: []const Source,
     findings: []const ResearchFinding,
-    research: []const ResearchTurn,
-    fetch_provider: FetchProvider,
-    fetch_stop: ?[]const u8,
-    search_provider: []const u8,
-    search_stop: ?[]const u8,
-) ![]u8 {
+    candidates: []const Candidate,
+    notice: ?[]const u8,
+) !Reply {
     const plan = if (report.revision) |revision| revision.plan else draft;
-    var used: [max_fetches]bool = @splat(false);
     var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
+    var links: std.ArrayList(Reply.Link) = .empty;
+    errdefer {
+        for (links.items) |link| allocator.free(link.url);
+        links.deinit(allocator);
+    }
     const writer = &out.writer;
 
     if (findings.len == 0) try writer.writeAll("Draft (no external evidence)\n\n");
@@ -1069,70 +1095,106 @@ fn renderExplore(
         try writer.writeAll("\n\nLater");
         for (report.later) |item| try writer.print("\n- {s}", .{item});
     }
-    if (findings.len != 0) {
-        try writer.writeAll("\n\nFindings");
-        for (findings, 1..) |finding, id| {
-            try writer.print("\n[F{d}] {s}\n    {s}", .{ id, finding.question, finding.conclusion });
-            for (finding.evidence) |item| {
-                used[item.source - 1] = true;
-                try writer.print("\n    [{d}] “{s}”", .{ item.source, item.quote });
-            }
-        }
-    }
-    try writer.print("\n\nResearch status\nSearch provider: {s}\nFetch provider: {s}", .{ search_provider, @tagName(fetch_provider) });
-    if (research.len == 0) try writer.writeAll("\nNo web search was sent.");
-    for (research) |turn| {
-        try writer.print("\n- {s} “{s}”", .{ @tagName(turn.search.intent), turn.search.query });
-        const returned = turn.returned orelse {
-            try writer.writeAll(" — search failed before returning usable results.");
-            continue;
-        };
-        var selected: usize = 0;
-        var fetch_attempts: usize = 0;
-        var usable: [max_fetches]bool = @splat(false);
-        for (turn.candidates) |candidate| {
-            const outcome = candidate.read orelse continue;
-            selected += 1;
-            switch (outcome) {
-                .fetched, .failed => fetch_attempts += 1,
-                else => {},
-            }
-            switch (outcome) {
-                .fetched, .reused => |id| usable[id - 1] = true,
-                else => {},
-            }
-        }
-        try writer.print(" — returned {d}, candidates {d}, selected {d}, fetch attempts {d}, usable pages {d}.", .{
-            returned, turn.candidates.len, selected, fetch_attempts, std.mem.countScalar(bool, &usable, true),
+    if (notice) |message| try writer.print("\n\n{s}", .{message});
+    if (sources.len != 0) try writer.writeAll("\n\nReferences");
+    for (sources) |source| {
+        try writer.print("\n\n[{d}] Read — {s}\n    ", .{
+            source.id, referenceTitle(source.title, source.content, source.url),
         });
-        for (turn.candidates) |candidate| {
-            const outcome = candidate.read orelse continue;
-            const title = std.mem.sliceTo(candidate.preview.title, '\n');
-            try writer.print("\n  [{d}] {s} — ", .{ candidate.id, if (title.len != 0) title else candidate.preview.url });
-            switch (outcome) {
-                .fetched => |id| try writer.print("fetched (source {d})", .{id}),
-                .reused => |id| try writer.print("reused (source {d})", .{id}),
-                .failed => |reason| try writer.print("fetch failed ({s})", .{reason}),
-                .previous_failure => |reason| try writer.print("previous fetch failed ({s})", .{reason}),
-                .skipped => |reason| try writer.print("fetch skipped ({s})", .{reason}),
-            }
+        try writeReferenceLink(allocator, &out, &links, source.url);
+        try writeReferenceFindings(writer, source.id, findings);
+        for (report.readings) |reading| {
+            if (reading.source != source.id) continue;
+            try writer.print("\n    {s} — {s} [F{d}]", .{
+                plan.branches[reading.branch - 1].title, reading.read_for, reading.finding,
+            });
         }
     }
-    if (search_stop) |reason| try writer.print("\n{s}", .{reason});
-    if (fetch_stop) |reason| try writer.print("\nWeb fetch unavailable: {s}", .{reason});
-    if (research.len != 0 and findings.len == 0) try writer.writeAll("\nNo web evidence is cited in this reply.");
-    if (std.mem.findScalar(bool, &used, true) != null) {
-        try writer.writeAll("\n\nSources");
-        for (sources, 0..) |source, index| {
-            if (!used[index]) continue;
-            try writer.print("\n[{d}] {s}\n    {s}", .{ source.id, source.title, source.url });
-            for (report.readings) |reading| {
-                if (reading.source != source.id) continue;
-                try writer.print("\n    {s} — {s} [F{d}]", .{
-                    plan.branches[reading.branch - 1].title, reading.read_for, reading.finding,
-                });
-            }
+
+    var shown_unread: std.StringHashMapUnmanaged(void) = .empty;
+    defer shown_unread.deinit(allocator);
+    var reference_id = sources.len;
+    for (candidates) |candidate| {
+        switch (candidate.read orelse continue) {
+            .fetched, .reused, .previous_failure => continue,
+            .failed, .skipped => {},
+        }
+        const url = candidate.preview.url;
+        const entry = try shown_unread.getOrPut(allocator, url);
+        if (entry.found_existing) continue;
+        if (reference_id == 0) try writer.writeAll("\n\nReferences");
+        reference_id += 1;
+        try writer.print("\n\n[{d}] Unread — {s}\n    ", .{
+            reference_id, referenceTitle(candidate.preview.title, "", url),
+        });
+        try writeReferenceLink(allocator, &out, &links, url);
+        try writer.writeAll("\n    Text unavailable. Open the link to read manually.");
+    }
+    const reply_text = try out.toOwnedSlice();
+    errdefer allocator.free(reply_text);
+    return .{ .text = reply_text, .links = try links.toOwnedSlice(allocator) };
+}
+
+fn referenceTitle(title: []const u8, content: []const u8, url: []const u8) []const u8 {
+    const decorations = " \t\r#=-_~\x60";
+    const first = std.mem.trim(u8, std.mem.sliceTo(title, '\n'), " \t\r");
+    if (std.mem.trim(u8, first, decorations).len != 0) return first;
+
+    var lines = std.mem.splitScalar(u8, content, '\n');
+    while (lines.next()) |line| {
+        const heading = std.mem.trim(u8, line, decorations);
+        if (heading.len != 0) return if (heading.len <= 160) heading else url;
+    }
+    return url;
+}
+
+fn writeReferenceLink(
+    allocator: std.mem.Allocator,
+    out: *std.Io.Writer.Allocating,
+    links: *std.ArrayList(Reply.Link),
+    url: []const u8,
+) !void {
+    const uri = std.Uri.parse(url) catch return out.writer.writeAll(url);
+    if (!std.ascii.eqlIgnoreCase(uri.scheme, "https") and !std.ascii.eqlIgnoreCase(uri.scheme, "http"))
+        return out.writer.writeAll(url);
+    const host = uri.host orelse return out.writer.writeAll(url);
+    // OSC 8 targets must not contain terminal control characters.
+    for (url) |byte| {
+        if (byte < 0x21 or byte > 0x7e) return out.writer.writeAll(url);
+    }
+    const start = out.written().len;
+    try out.writer.print("{s} ↗", .{switch (host) {
+        .raw, .percent_encoded => |name| name,
+    }});
+    const target = try allocator.dupe(u8, url);
+    errdefer allocator.free(target);
+    try links.append(allocator, .{ .start = start, .end = out.written().len, .url = target });
+}
+
+fn writeReferenceFindings(writer: *std.Io.Writer, source_id: usize, findings: []const ResearchFinding) !void {
+    var has_findings = false;
+    for (findings, 1..) |finding, finding_id| {
+        var evidence_sources: std.StaticBitSet(max_fetches) = .empty;
+        for (finding.evidence) |item| evidence_sources.set(item.source - 1);
+        if (!evidence_sources.isSet(source_id - 1)) continue;
+        if (!has_findings) {
+            try writer.writeAll("\n    Findings:");
+            has_findings = true;
+        }
+
+        const first_source = evidence_sources.findFirstSet().? + 1;
+        if (source_id == first_source) {
+            try writer.print("\n    • [F{d}] {s}", .{ finding_id, finding.conclusion });
+            if (evidence_sources.count() == 1) continue;
+            try writer.writeAll(" (joint evidence");
+            var refs = evidence_sources.iterator(.{});
+            while (refs.next()) |index| try writer.print(" [{d}]", .{index + 1});
+            try writer.writeByte(')');
+        } else {
+            try writer.print("\n    • [F{d}] Joint finding under [{d}]", .{ finding_id, first_source });
+        }
+        for (finding.evidence) |item| {
+            if (item.source == source_id) try writer.print("\n      “{s}”", .{item.quote});
         }
     }
-    return out.toOwnedSlice();
 }
