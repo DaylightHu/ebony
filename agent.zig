@@ -358,19 +358,23 @@ fn explore(
 
     const model = try ProviderConnection.init(temp, config, provider_id);
     const chat_uri = try std.Uri.parse(try std.fmt.allocPrint(temp, "{s}/chat/completions", .{model.base}));
-    const search_id = config.websearch.provider orelse provider_id;
+    const search_id = config.websearch.provider orelse if (std.mem.eql(u8, provider_id, "deepseek")) provider_id else "none";
     var search_stop: ?[]const u8 = null;
-    const web = if (config.websearch.provider != null) blk: {
+    const web = blk: {
         if (!std.mem.eql(u8, search_id, "deepseek")) {
-            search_stop = "The configured web search provider is unsupported.";
+            search_stop = if (config.websearch.provider != null)
+                "The configured web search provider is unsupported."
+            else
+                "No supported web search provider is configured.";
             break :blk null;
         }
+        if (config.websearch.provider == null) break :blk model;
         break :blk ProviderConnection.init(temp, config, search_id) catch |err| {
             if (err == error.OutOfMemory) return err;
             search_stop = try std.fmt.allocPrint(temp, "Could not configure web search ({s}).", .{@errorName(err)});
             break :blk null;
         };
-    } else model;
+    };
     const tools_base = if (web) |connection| try std.fmt.allocPrint(temp, "{s}{s}/tools", .{
         connection.base, if (std.mem.endsWith(u8, connection.base, "/v1")) @as([]const u8, "") else "/v1",
     }) else null;
@@ -406,9 +410,9 @@ fn explore(
     var repair: ?struct { previous_reply: []const u8, problem: ExploreProblem } = null;
     for (1..max_model_turns + 1) |round| {
         const required_action: ?enum { plan, discover } =
-            if (config.websearch.provider != null and draft == null)
+            if (draft == null)
                 .plan
-            else if (config.websearch.provider != null and research.items.len == 0 and search_stop == null)
+            else if (web != null and research.items.len == 0 and search_stop == null)
                 .discover
             else
                 null;
@@ -867,6 +871,7 @@ fn renderExplore(
     defer out.deinit();
     const writer = &out.writer;
 
+    if (findings.len == 0) try writer.writeAll("Draft (no external evidence)\n\n");
     try writer.print("Current understanding\n{s}", .{plan.current_understanding});
     if (plan.branches.len != 0) {
         try writer.writeAll("\n\nNext nodes");
