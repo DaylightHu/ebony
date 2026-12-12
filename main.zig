@@ -211,12 +211,12 @@ fn processKeyPress(
                     agentState.clear(io, allocator);
                     mode.changeMode(currentMode, .normal);
                 },
-                '\r', '\n' => agentState.submit(io, allocator, activeNode.* orelse return false, nodes.items),
-                0x04, 0x15 => { // Ctrl+D / Ctrl+U scroll the reply.
+                '\r' => agentState.submit(io, allocator, activeNode.* orelse return false, nodes.items),
+                '\n', 0x0b, 0x04, 0x15 => { // Ctrl+J / Ctrl+K, with Ctrl+D / Ctrl+U as aliases.
                     const reply = agentState.result orelse return false;
                     const limit = try renderer.agentReplyLimit(ws, reply);
                     const top = @min(agentState.reply_scroll, limit);
-                    agentState.reply_scroll = if (key == 0x04) @min(top + 1, limit) else top -| 1;
+                    agentState.reply_scroll = if (key == '\n' or key == 0x04) @min(top + 1, limit) else top -| 1;
                 },
                 '\x08', '\x7f' => {
                     if (agentState.question.items.len == 0) return false;
@@ -250,6 +250,10 @@ pub fn main(init: std.process.Init) !void {
     var modified = original;
     modified.lflag.ICANON = false;
     modified.lflag.ECHO = false;
+    // Preserve Enter (CR) and Ctrl+J (LF) as distinct input bytes.
+    modified.iflag.ICRNL = false;
+    modified.iflag.INLCR = false;
+    modified.iflag.IGNCR = false;
     modified.cc[@backingInt(std.posix.V.MIN)] = 1;
     modified.cc[@backingInt(std.posix.V.TIME)] = 0;
     try std.posix.tcsetattr(fd, .NOW, modified);
