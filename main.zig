@@ -282,7 +282,10 @@ pub fn main(init: std.process.Init) !void {
     var textCursor: usize = 0;
     var editMessage: []const u8 = "";
     var utf8Input: input.Utf8Input = .{};
-    var agentState: agent.State = .{ .config = agent.loadConfig(io, init.arena.allocator(), init.environ_map) };
+    var agentState: agent.State = .{
+        .config = agent.loadConfig(io, init.arena.allocator(), init.environ_map),
+        .environ = init.environ_map,
+    };
     defer {
         agentState.clear(io, allocator);
         agentState.question.deinit(allocator);

@@ -31,6 +31,8 @@ const ProviderConnection = struct {
     }
 };
 
+const FetchProvider = enum { deepseek, lightpanda };
+
 pub const Config = struct {
     agent: struct {
         level: u8 = 0,
@@ -42,6 +44,10 @@ pub const Config = struct {
     } = .{},
     websearch: struct {
         provider: ?[]const u8 = null,
+    } = .{},
+    webfetch: struct {
+        provider: FetchProvider = .deepseek,
+        executable: []const u8 = "lightpanda",
     } = .{},
     providers: std.json.ArrayHashMap(Provider) = .{},
 };
@@ -67,6 +73,7 @@ pub fn loadConfig(io: std.Io, arena: std.mem.Allocator, env: *const std.process.
 
 pub const State = struct {
     config: anyerror!Config,
+    environ: *const std.process.Environ.Map,
     question: std.ArrayList(u8) = .empty,
     message: []const u8 = "",
     result: ?[]u8 = null,
@@ -100,7 +107,7 @@ pub const State = struct {
             return;
         };
         self.finished.reset();
-        const future = io.concurrent(explore, .{ io, allocator, config, context, &self.finished }) catch |err| {
+        const future = io.concurrent(explore, .{ io, allocator, config, self.environ, context, &self.finished }) catch |err| {
             allocator.free(context);
             self.message = @errorName(err);
             return;
@@ -338,6 +345,7 @@ fn explore(
     io: std.Io,
     allocator: std.mem.Allocator,
     config: Config,
+    environ: *const std.process.Environ.Map,
     context: []const u8,
     finished: *std.Io.Event,
 ) anyerror![]u8 {
@@ -375,9 +383,13 @@ fn explore(
             break :blk null;
         };
     };
-    const tools_base = if (web) |connection| try std.fmt.allocPrint(temp, "{s}{s}/tools", .{
-        connection.base, if (std.mem.endsWith(u8, connection.base, "/v1")) @as([]const u8, "") else "/v1",
-    }) else null;
+    const search_uri = if (web) |connection| try toolUri(temp, connection, "search") else null;
+    var fetch_stop: ?[]const u8 = null;
+    const fetch_backend = FetchBackend.init(temp, config, environ) catch |err| blk: {
+        if (err == error.OutOfMemory) return err;
+        fetch_stop = try std.fmt.allocPrint(temp, "Could not configure web fetch ({s}).", .{@errorName(err)});
+        break :blk null;
+    };
     var client: std.http.Client = .{ .allocator = allocator, .io = io };
     defer client.deinit();
     const response_buffer = try temp.alloc(u8, 2 * 1024 * 1024);
@@ -393,11 +405,6 @@ fn explore(
     const SearchResponse = struct {
         results: []const SearchCandidate,
     };
-    const FetchedPage = struct {
-        title: []const u8 = "",
-        content: []const u8,
-    };
-
     var draft: ?ExplorePlan = null;
     var sources: std.ArrayList(Source) = .empty;
     var research: std.ArrayList(ResearchTurn) = .empty;
@@ -406,7 +413,6 @@ fn explore(
     // Research turns keep slices into the candidate list.
     try candidates.ensureTotalCapacity(temp, max_searches * candidates_per_search);
     var fetched_urls: std.StringHashMapUnmanaged(ReadOutcome) = .empty;
-    var fetch_stop: ?[]const u8 = null;
     var repair: ?struct { previous_reply: []const u8, problem: ExploreProblem } = null;
     for (1..max_model_turns + 1) |round| {
         const required_action: ?enum { plan, discover } =
@@ -426,6 +432,7 @@ fn explore(
             .max_reads_per_action = max_reads_per_action,
             .fetches_remaining = if (fetch_stop != null or web == null) 0 else max_fetches - fetched_urls.count(),
             .search_stop = search_stop,
+            .fetch_stop = fetch_stop,
             .repair = repair,
         }, .{});
         const user_content = try std.fmt.allocPrint(temp, "Task (json):\n{s}\nSearch material (json):\n{s}", .{ context, evidence });
@@ -445,7 +452,7 @@ fn explore(
             if (err == error.Canceled or err == error.OutOfMemory) return err;
             const plan = draft orelse return err;
             const reason = try std.fmt.allocPrint(temp, "Could not finish the model reply ({s}); showing the draft and collected findings.", .{@errorName(err)});
-            return renderExplore(allocator, plan, .{}, sources.items, findings.items, research.items, search_id, reason);
+            return renderExplore(allocator, plan, .{}, sources.items, findings.items, research.items, config.webfetch.provider, fetch_stop, search_id, reason);
         };
         const chat_ms = chat_start.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
         const chat = try std.json.parseFromSliceLeaky(ChatResponse, temp, chat_body, .{
@@ -463,7 +470,7 @@ fn explore(
         });
         if (chat.choices.len == 0) return error.EmptyModelResponse;
         if (std.mem.eql(u8, chat.choices[0].finish_reason orelse "", "length")) {
-            if (draft) |plan| return renderExplore(allocator, plan, .{}, sources.items, findings.items, research.items, search_id, "The model reached its output limit; showing the draft and collected findings.");
+            if (draft) |plan| return renderExplore(allocator, plan, .{}, sources.items, findings.items, research.items, config.webfetch.provider, fetch_stop, search_id, "The model reached its output limit; showing the draft and collected findings.");
             return error.ExploreResponseTruncated;
         }
         const content = chat.choices[0].message.content orelse "";
@@ -544,7 +551,7 @@ fn explore(
                     try std.fmt.allocPrint(temp, "{s} Branch {d}: {s}", .{ summary, branch, issue.reason })
                 else
                     try std.fmt.allocPrint(temp, "{s} {s}", .{ summary, issue.reason });
-                if (draft) |plan| return renderExplore(allocator, plan, .{}, sources.items, findings.items, research.items, search_id, message);
+                if (draft) |plan| return renderExplore(allocator, plan, .{}, sources.items, findings.items, research.items, config.webfetch.provider, fetch_stop, search_id, message);
                 return allocator.dupe(u8, message);
             }
             repair = .{ .previous_reply = content, .problem = issue };
@@ -558,17 +565,16 @@ fn explore(
             continue;
         }
         if (reply.report) |report|
-            return renderExplore(allocator, draft.?, report, sources.items, findings.items, research.items, search_id, search_stop);
+            return renderExplore(allocator, draft.?, report, sources.items, findings.items, research.items, config.webfetch.provider, fetch_stop, search_id, search_stop);
 
         if (reply.search) |lookup| {
             try research.append(temp, .{ .search = lookup });
-            const search_uri = try std.Uri.parse(try std.fmt.allocPrint(temp, "{s}/search", .{tools_base.?}));
             const search_payload = try std.json.Stringify.valueAlloc(temp, .{
                 .query = lookup.query,
                 .count = candidates_per_search,
                 .need_content = false,
             }, .{});
-            const search_body = postJson(&client, search_uri, web.?.bearer, search_payload, response_buffer, null) catch |err| {
+            const search_body = postJson(&client, search_uri.?, web.?.bearer, search_payload, response_buffer, null) catch |err| {
                 if (err == error.Canceled or err == error.OutOfMemory) return err;
                 search_stop = try std.fmt.allocPrint(temp, "Search failed ({s}).", .{@errorName(err)});
                 continue;
@@ -609,7 +615,6 @@ fn explore(
 
         const ids = reply.read.?;
         if (ids.len == 0) continue;
-        const fetch_uri = try std.Uri.parse(try std.fmt.allocPrint(temp, "{s}/fetch", .{tools_base.?}));
         for (ids) |id| {
             const candidate = &candidates.items[id - 1];
             if (candidate.read != null) continue;
@@ -631,26 +636,23 @@ fn explore(
                 continue;
             }
 
-            const fetch_payload = try std.json.Stringify.valueAlloc(temp, .{ .url = url }, .{});
             const fetch_start = std.Io.Clock.awake.now(io);
-            var fetch_response: HttpResponse = .{};
-            const fetched_result = postJson(&client, fetch_uri, web.?.bearer, fetch_payload, response_buffer, if (config.agent.trace) &fetch_response else null);
+            var fetch_trace: FetchTrace = .{};
+            const fetched_result = fetch_backend.?.read(temp, &client, url, response_buffer, &fetch_trace);
             const fetch_ms = fetch_start.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
             const outcome: ReadOutcome = read: {
-                const fetched_body = fetched_result catch |err| {
+                const fetched = fetched_result catch |err| {
                     switch (err) {
                         error.Canceled, error.OutOfMemory => return err,
-                        error.ApiKeyRejected, error.InsufficientApiBalance, error.ApiRateLimited => fetch_stop = @errorName(err),
+                        error.ApiKeyRejected, error.InsufficientApiBalance, error.ApiRateLimited, error.LightpandaNotFound => fetch_stop = @errorName(err),
                         else => {},
                     }
-                    break :read .{ .failed = if (err == error.ApiEndpointNotFound) "HTTP 404" else @errorName(err) };
-                };
-                const fetched = std.json.parseFromSliceLeaky(FetchedPage, temp, fetched_body, .{
-                    .ignore_unknown_fields = true,
-                    .allocate = .alloc_always,
-                }) catch |err| {
-                    if (err == error.OutOfMemory) return err;
-                    break :read .{ .failed = "InvalidFetchResponse" };
+                    const reason = switch (err) {
+                        error.ApiEndpointNotFound => "HTTP 404",
+                        error.FetchHttpError => try std.fmt.allocPrint(temp, "HTTP {d}", .{fetch_trace.http_status.?}),
+                        else => @errorName(err),
+                    };
+                    break :read .{ .failed = reason };
                 };
                 const page_text = std.mem.trim(u8, fetched.content, " \t\r\n");
                 if (page_text.len == 0) break :read .{ .failed = "EmptyContent" };
@@ -666,18 +668,18 @@ fn explore(
                 break :read .{ .fetched = sources.items.len };
             };
             if (config.agent.trace) {
-                const ApiError = struct { @"error": ?struct { message: ?[]const u8 = null } = null };
-                const api_error = std.json.parseFromSliceLeaky(ApiError, temp, fetch_response.error_body, .{
-                    .ignore_unknown_fields = true,
-                }) catch ApiError{};
                 traceEvent(io, .{
                     .event = "fetch",
                     .round = round,
                     .candidate_id = id,
-                    .provider = search_id,
+                    .provider = config.webfetch.provider,
                     .url = url,
-                    .http_status = if (fetch_response.status) |status| @backingInt(status) else null,
-                    .error_message = if (api_error.@"error") |detail| detail.message else null,
+                    .resolved_url = fetch_trace.resolved_url,
+                    .http_status = fetch_trace.http_status,
+                    .content_type = fetch_trace.content_type,
+                    .exit_code = fetch_trace.exit_code,
+                    .error_message = fetch_trace.error_message,
+                    .stderr = fetch_trace.stderr,
                     .elapsed_ms = fetch_ms,
                     .outcome = outcome,
                 });
@@ -686,8 +688,174 @@ fn explore(
             candidate.read = outcome;
         }
     }
-    if (draft) |plan| return renderExplore(allocator, plan, .{}, sources.items, findings.items, research.items, search_id, "Explore reached its turn limit; showing the draft and collected findings.");
+    if (draft) |plan| return renderExplore(allocator, plan, .{}, sources.items, findings.items, research.items, config.webfetch.provider, fetch_stop, search_id, "Explore reached its turn limit; showing the draft and collected findings.");
     return allocator.dupe(u8, "Explore reached its turn limit before producing a draft.");
+}
+
+fn toolUri(allocator: std.mem.Allocator, connection: ProviderConnection, tool: []const u8) !std.Uri {
+    const version = if (std.mem.endsWith(u8, connection.base, "/v1")) "" else "/v1";
+    return std.Uri.parse(try std.fmt.allocPrint(allocator, "{s}{s}/tools/{s}", .{ connection.base, version, tool }));
+}
+
+const FetchedPage = struct {
+    title: []const u8 = "",
+    content: []const u8,
+};
+
+const FetchTrace = struct {
+    http_status: ?u16 = null,
+    resolved_url: ?[]const u8 = null,
+    content_type: ?[]const u8 = null,
+    exit_code: ?u8 = null,
+    error_message: ?[]const u8 = null,
+    stderr: ?[]const u8 = null,
+};
+
+const FetchBackend = union(FetchProvider) {
+    deepseek: struct { uri: std.Uri, bearer: []const u8 },
+    lightpanda: Lightpanda,
+
+    fn init(allocator: std.mem.Allocator, config: Config, environ: *const std.process.Environ.Map) !FetchBackend {
+        switch (config.webfetch.provider) {
+            .deepseek => {
+                const connection = try ProviderConnection.init(allocator, config, "deepseek");
+                return .{ .deepseek = .{ .uri = try toolUri(allocator, connection, "fetch"), .bearer = connection.bearer } };
+            },
+            .lightpanda => {
+                const executable = config.webfetch.executable;
+                if (executable.len == 0 or std.mem.findScalar(u8, executable, 0) != null)
+                    return error.InvalidLightpandaExecutable;
+                var child_environ: std.process.Environ.Map = .init(allocator);
+                // Preserve network settings without passing unrelated environment variables to the browser.
+                for ([_][]const u8{
+                    "PATH",         "http_proxy",     "https_proxy", "all_proxy", "no_proxy",
+                    "HTTP_PROXY",   "HTTPS_PROXY",    "ALL_PROXY",   "NO_PROXY",  "SSL_CERT_FILE",
+                    "SSL_CERT_DIR", "CURL_CA_BUNDLE",
+                }) |key| {
+                    if (environ.get(key)) |value| try child_environ.put(key, value);
+                }
+                try child_environ.put("LIGHTPANDA_DISABLE_TELEMETRY", "true");
+                return .{ .lightpanda = .{ .executable = executable, .environ = child_environ } };
+            },
+        }
+    }
+
+    fn read(
+        backend: FetchBackend,
+        allocator: std.mem.Allocator,
+        client: *std.http.Client,
+        url: []const u8,
+        response_buffer: []u8,
+        trace: *FetchTrace,
+    ) !FetchedPage {
+        switch (backend) {
+            .deepseek => |connection| {
+                const payload = try std.json.Stringify.valueAlloc(allocator, .{ .url = url }, .{});
+                var response: HttpResponse = .{};
+                const body = postJson(client, connection.uri, connection.bearer, payload, response_buffer, &response) catch |err| {
+                    if (response.status) |status| trace.http_status = @backingInt(status);
+                    const ApiError = struct { @"error": ?struct { message: ?[]const u8 = null } = null };
+                    const api_error = std.json.parseFromSliceLeaky(ApiError, allocator, response.error_body, .{
+                        .ignore_unknown_fields = true,
+                        .allocate = .alloc_always,
+                    }) catch ApiError{};
+                    if (api_error.@"error") |detail| trace.error_message = detail.message;
+                    return err;
+                };
+                if (response.status) |status| trace.http_status = @backingInt(status);
+                return std.json.parseFromSliceLeaky(FetchedPage, allocator, body, .{
+                    .ignore_unknown_fields = true,
+                    .allocate = .alloc_always,
+                }) catch |err| switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    else => error.InvalidFetchResponse,
+                };
+            },
+            .lightpanda => |browser| return readLightpanda(allocator, client.allocator, client.io, browser, url, trace),
+        }
+    }
+};
+
+const Lightpanda = struct {
+    executable: []const u8,
+    environ: std.process.Environ.Map,
+};
+
+fn readLightpanda(
+    allocator: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    browser: Lightpanda,
+    url: []const u8,
+    trace: *FetchTrace,
+) !FetchedPage {
+    const output = std.process.run(gpa, io, .{
+        .argv = &.{
+            browser.executable,     "fetch",
+            "--obey-robots",        "--block-private-networks",
+            "--dump",               "markdown",
+            "--strip-mode",         "clutter",
+            "--fail-on-http-error", "--json",
+            "--dump-max-bytes",     "262144",
+            url,
+        },
+        .environ_map = &browser.environ,
+        .stdout_limit = .limited(2 * 1024 * 1024),
+        .stderr_limit = .limited(64 * 1024),
+        .timeout = (std.Io.Timeout{ .duration = .{ .clock = .awake, .raw = .fromSeconds(20) } }).toDeadline(io),
+    }) catch |err| switch (err) {
+        error.FileNotFound => return error.LightpandaNotFound,
+        error.Timeout => return error.LightpandaTimedOut,
+        else => return err,
+    };
+    defer gpa.free(output.stdout);
+    defer gpa.free(output.stderr);
+
+    if (output.stderr.len != 0) {
+        const preview = utf8Prefix(output.stderr, 4096);
+        if (std.unicode.utf8ValidateSlice(preview)) trace.stderr = try allocator.dupe(u8, preview);
+    }
+    const exit_code = switch (output.term) {
+        .exited => |code| code,
+        else => return error.LightpandaTerminated,
+    };
+    trace.exit_code = exit_code;
+
+    const Response = struct {
+        title: ?[]const u8 = null,
+        content: ?[]const u8 = null,
+        url: ?[]const u8 = null,
+        http_status: ?u16 = null,
+        headers: []const struct { name: []const u8, value: []const u8 } = &.{},
+        @"error": ?[]const u8 = null,
+        terminated: bool = false,
+        bot_challenge: ?std.json.Value = null,
+    };
+    const page = std.json.parseFromSliceLeaky(Response, allocator, output.stdout, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    }) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        return if (exit_code != 0) error.LightpandaFailed else error.InvalidFetchResponse;
+    };
+    // Lightpanda reports 0 when navigation did not get an HTTP response.
+    trace.http_status = if (page.http_status == 0) null else page.http_status;
+    trace.resolved_url = page.url;
+    trace.error_message = page.@"error";
+    for (page.headers) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, "content-type")) {
+            trace.content_type = header.value;
+            break;
+        }
+    }
+    if (trace.http_status) |status| {
+        if (status >= 400) return error.FetchHttpError;
+    }
+    if (exit_code != 0 or page.@"error" != null or page.terminated) return error.LightpandaFailed;
+    if (page.bot_challenge != null) return error.LightpandaPageBlocked;
+    const status = trace.http_status orelse return error.InvalidFetchResponse;
+    if (status < 200 or status >= 300) return error.FetchHttpError;
+    return .{ .title = page.title orelse "", .content = page.content orelse "" };
 }
 
 fn traceEvent(io: std.Io, event: anytype) void {
@@ -862,6 +1030,8 @@ fn renderExplore(
     sources: []const Source,
     findings: []const ResearchFinding,
     research: []const ResearchTurn,
+    fetch_provider: FetchProvider,
+    fetch_stop: ?[]const u8,
     search_provider: []const u8,
     search_stop: ?[]const u8,
 ) ![]u8 {
@@ -909,7 +1079,7 @@ fn renderExplore(
             }
         }
     }
-    try writer.print("\n\nResearch status\nSearch provider: {s}", .{search_provider});
+    try writer.print("\n\nResearch status\nSearch provider: {s}\nFetch provider: {s}", .{ search_provider, @tagName(fetch_provider) });
     if (research.len == 0) try writer.writeAll("\nNo web search was sent.");
     for (research) |turn| {
         try writer.print("\n- {s} “{s}”", .{ @tagName(turn.search.intent), turn.search.query });
@@ -949,6 +1119,7 @@ fn renderExplore(
         }
     }
     if (search_stop) |reason| try writer.print("\n{s}", .{reason});
+    if (fetch_stop) |reason| try writer.print("\nWeb fetch unavailable: {s}", .{reason});
     if (research.len != 0 and findings.len == 0) try writer.writeAll("\nNo web evidence is cited in this reply.");
     if (std.mem.findScalar(bool, &used, true) != null) {
         try writer.writeAll("\n\nSources");
