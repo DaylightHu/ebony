@@ -143,13 +143,15 @@ pub const State = struct {
 };
 
 const max_searches = 3;
-const results_per_search = 3;
+const candidates_per_search = 15;
+const max_reads_per_action = 3;
+const max_fetches = max_searches * max_reads_per_action;
 const max_branches = 24;
 const max_source_bytes = 8 * 1024;
 const max_context_bytes = 8 * 1024;
 const explore_output_tokens = 8 * 1024;
-// A draft, a report, and a search and selection per lookup, each with one repair.
-const max_model_turns = 2 * (2 + 2 * max_searches);
+// Allow separate turns for a draft, report, each search, and each fetch, with repairs.
+const max_model_turns = 2 * (2 + max_searches + max_fetches);
 
 const explore_prompt =
     \\Explore the subject of the current note. Write in the user's language.
@@ -182,9 +184,12 @@ const explore_prompt =
     \\A search may follow a question uncovered during research.
     \\{"search":{"intent":"discover","question":"research question","query":"public search terms"}}
     \\Follow required_action when set. "discover" means a search with intent
-    \\"discover". After a search, use the candidate previews to choose pages that
-    \\address a gap in the draft or the research question. Return their one-based
-    \\positions in candidates as {"read":[1,3]}. Use {"read":[]} to skip the batch.
+    \\"discover". Once discovery is attempted, you can search again, read, or
+    \\report based on the available material. To read pages, select candidate IDs
+    \\from any search in research, for example {"read":[1,3]}. Use the previews
+    \\and read outcomes to decide which pages are worth fetching. Respect
+    \\max_reads_per_action and fetches_remaining. Candidate IDs identify pages
+    \\to fetch; evidence uses the IDs in sources.
     \\Evidence quotes come from sources, not candidate previews.
     \\Record new, concise conclusions only when supported by evidence. Each quote
     \\must be an exact, single-line excerpt from the supplied source. An outline
@@ -247,11 +252,24 @@ const SearchCandidate = struct {
     summary: ?[]const u8 = null,
 };
 
+const ReadOutcome = union(enum) {
+    fetched: usize,
+    reused: usize,
+    failed: []const u8,
+    previous_failure: []const u8,
+    skipped: []const u8,
+};
+
+const Candidate = struct {
+    id: usize,
+    preview: SearchCandidate,
+    read: ?ReadOutcome = null,
+};
+
 const ResearchTurn = struct {
     search: ExploreSearch,
-    source_ids: []const usize,
-    candidates: ?usize = null,
-    fetch_attempts: usize = 0,
+    returned: ?usize = null,
+    candidates: []const Candidate = &.{},
 };
 
 const ResearchFinding = struct {
@@ -359,7 +377,7 @@ fn explore(
         },
     };
     const SearchResponse = struct {
-        results: []SearchCandidate,
+        results: []const SearchCandidate,
     };
     const FetchedPage = struct {
         title: []const u8 = "",
@@ -370,12 +388,15 @@ fn explore(
     var sources: std.ArrayList(Source) = .empty;
     var research: std.ArrayList(ResearchTurn) = .empty;
     var findings: std.ArrayList(ResearchFinding) = .empty;
-    var attempted_urls: std.ArrayList([]const u8) = .empty;
-    var candidates: []const SearchCandidate = &.{};
+    var candidates: std.ArrayList(Candidate) = .empty;
+    // Research turns keep slices into the candidate list.
+    try candidates.ensureTotalCapacity(temp, max_searches * candidates_per_search);
+    var fetched_urls: std.StringHashMapUnmanaged(ReadOutcome) = .empty;
+    var fetch_stop: ?[]const u8 = null;
     var repair: ?struct { previous_reply: []const u8, problem: ExploreProblem } = null;
     for (0..max_model_turns) |_| {
-        const required_action: ?enum { plan, discover, read } =
-            if (candidates.len != 0) .read else if (config.websearch.provider != null and draft == null)
+        const required_action: ?enum { plan, discover } =
+            if (config.websearch.provider != null and draft == null)
                 .plan
             else if (config.websearch.provider != null and research.items.len == 0 and search_stop == null)
                 .discover
@@ -386,9 +407,10 @@ fn explore(
             .sources = sources.items,
             .research = research.items,
             .findings = findings.items,
-            .candidates = candidates,
             .required_action = required_action,
             .searches_remaining = if (search_stop != null) 0 else max_searches - research.items.len,
+            .max_reads_per_action = max_reads_per_action,
+            .fetches_remaining = if (fetch_stop != null or web == null) 0 else max_fetches - fetched_urls.count(),
             .search_stop = search_stop,
             .repair = repair,
         }, .{});
@@ -435,8 +457,6 @@ fn explore(
                 problem = .{ .reason = "Propose a draft before discovery." };
             } else if (required_action == .discover and (reply.search == null or reply.search.?.intent != .discover)) {
                 problem = .{ .reason = "Return a discovery search for the draft." };
-            } else if (required_action == .read and reply.read == null) {
-                problem = .{ .reason = "Select pages from the current candidates, or return an empty read list." };
             } else if (validateFindings(reply.findings, sources.items)) |issue| {
                 problem = issue;
             } else if (reply.plan) |plan| {
@@ -451,11 +471,14 @@ fn explore(
                 else
                     .{ .reason = "Propose a draft before reporting." };
             } else if (reply.read) |ids| {
-                if (candidates.len == 0) problem = .{ .reason = "There are no candidates to read." };
-                for (ids, 0..) |id, index| {
-                    if (id == 0 or id > candidates.len or std.mem.findScalar(usize, ids[0..index], id) != null) {
-                        problem = .{ .reason = "Select distinct one-based positions from the current candidates." };
-                        break;
+                if (ids.len > max_reads_per_action) {
+                    problem = .{ .reason = "Select at most max_reads_per_action candidate IDs." };
+                } else {
+                    for (ids, 0..) |id, index| {
+                        if (id == 0 or id > candidates.items.len or std.mem.findScalar(usize, ids[0..index], id) != null) {
+                            problem = .{ .reason = "Select distinct IDs from the candidates in research." };
+                            break;
+                        }
                     }
                 }
             } else if (reply.search) |*lookup| {
@@ -503,11 +526,11 @@ fn explore(
             return renderExplore(allocator, draft.?, report, sources.items, findings.items, research.items, search_id, search_stop);
 
         if (reply.search) |lookup| {
-            try research.append(temp, .{ .search = lookup, .source_ids = &.{} });
+            try research.append(temp, .{ .search = lookup });
             const search_uri = try std.Uri.parse(try std.fmt.allocPrint(temp, "{s}/search", .{tools_base.?}));
             const search_payload = try std.json.Stringify.valueAlloc(temp, .{
                 .query = lookup.query,
-                .count = results_per_search,
+                .count = candidates_per_search,
                 .need_content = false,
             }, .{});
             const search_body = postJson(&client, search_uri, web.?.bearer, search_payload, response_buffer) catch |err| {
@@ -523,72 +546,81 @@ fn explore(
                 search_stop = "The search service returned an invalid response.";
                 continue;
             };
-            research.items[research.items.len - 1].candidates = search.results.len;
-            var count: usize = 0;
+            const first = candidates.items.len;
             for (search.results) |page| {
-                if (count == results_per_search) break;
+                if (candidates.items.len - first == candidates_per_search) break;
                 const url = std.mem.sliceTo(page.url, '#');
                 if (url.len > 8192 or std.mem.findAny(u8, url, " \t\r\n") != null) continue;
                 const uri = std.Uri.parse(url) catch continue;
                 if (!std.ascii.eqlIgnoreCase(uri.scheme, "https") and !std.ascii.eqlIgnoreCase(uri.scheme, "http")) continue;
                 if (uri.host == null or uri.user != null or uri.password != null) continue;
-                search.results[count] = page;
-                search.results[count].url = url;
-                count += 1;
+                var preview = page;
+                preview.url = url;
+                candidates.appendAssumeCapacity(.{ .id = candidates.items.len + 1, .preview = preview });
             }
-            candidates = search.results[0..count];
+            const turn = &research.items[research.items.len - 1];
+            turn.returned = search.results.len;
+            turn.candidates = candidates.items[first..];
             continue;
         }
 
+        const ids = reply.read.?;
+        if (ids.len == 0) continue;
         const fetch_uri = try std.Uri.parse(try std.fmt.allocPrint(temp, "{s}/fetch", .{tools_base.?}));
-        const turn = &research.items[research.items.len - 1];
-        var source_ids: std.ArrayList(usize) = .empty;
-        pages: for (reply.read.?) |id| {
-            const page = candidates[id - 1];
-            const url = page.url;
-            for (sources.items) |source| {
-                if (std.mem.eql(u8, source.url, url)) {
-                    if (std.mem.findScalar(usize, source_ids.items, source.id) == null)
-                        try source_ids.append(temp, source.id);
-                    continue :pages;
-                }
-            }
-            for (attempted_urls.items) |attempted| {
-                if (std.mem.eql(u8, attempted, url)) continue :pages;
-            }
-            try attempted_urls.append(temp, url);
-
-            const fetch_payload = try std.json.Stringify.valueAlloc(temp, .{ .url = url }, .{});
-            turn.fetch_attempts += 1;
-            const fetched_body = postJson(&client, fetch_uri, web.?.bearer, fetch_payload, response_buffer) catch |err| switch (err) {
-                error.Canceled, error.OutOfMemory => return err,
-                error.ApiKeyRejected, error.InsufficientApiBalance, error.ApiRateLimited => {
-                    search_stop = try std.fmt.allocPrint(temp, "Page retrieval failed ({s}).", .{@errorName(err)});
-                    break :pages;
-                },
-                else => continue,
-            };
-            const fetched = std.json.parseFromSliceLeaky(FetchedPage, temp, fetched_body, .{
-                .ignore_unknown_fields = true,
-                .allocate = .alloc_always,
-            }) catch |err| {
-                if (err == error.OutOfMemory) return err;
+        for (ids) |id| {
+            const candidate = &candidates.items[id - 1];
+            if (candidate.read != null) continue;
+            const url = candidate.preview.url;
+            if (fetched_urls.get(url)) |previous| {
+                candidate.read = switch (previous) {
+                    .fetched => |source| .{ .reused = source },
+                    .failed => |reason| .{ .previous_failure = reason },
+                    else => unreachable,
+                };
                 continue;
+            }
+            if (fetch_stop) |reason| {
+                candidate.read = .{ .skipped = reason };
+                continue;
+            }
+            if (fetched_urls.count() == max_fetches) {
+                candidate.read = .{ .skipped = "FetchBudgetReached" };
+                continue;
+            }
+
+            const outcome: ReadOutcome = read: {
+                const fetch_payload = try std.json.Stringify.valueAlloc(temp, .{ .url = url }, .{});
+                const fetched_body = postJson(&client, fetch_uri, web.?.bearer, fetch_payload, response_buffer) catch |err| {
+                    switch (err) {
+                        error.Canceled, error.OutOfMemory => return err,
+                        error.ApiKeyRejected, error.InsufficientApiBalance, error.ApiRateLimited => fetch_stop = @errorName(err),
+                        else => {},
+                    }
+                    break :read .{ .failed = @errorName(err) };
+                };
+                const fetched = std.json.parseFromSliceLeaky(FetchedPage, temp, fetched_body, .{
+                    .ignore_unknown_fields = true,
+                    .allocate = .alloc_always,
+                }) catch |err| {
+                    if (err == error.OutOfMemory) return err;
+                    break :read .{ .failed = "InvalidFetchResponse" };
+                };
+                const page_text = std.mem.trim(u8, fetched.content, " \t\r\n");
+                if (page_text.len == 0) break :read .{ .failed = "EmptyContent" };
+                if (isMissingPage(fetched.title, page_text)) break :read .{ .failed = "MissingPage" };
+                const title = if (fetched.title.len != 0) fetched.title else candidate.preview.title;
+                try sources.append(temp, .{
+                    .id = sources.items.len + 1,
+                    .url = url,
+                    .title = std.mem.sliceTo(title, '\n'),
+                    .content = utf8Prefix(page_text, max_source_bytes),
+                    .outline = try documentOutline(temp, page_text),
+                });
+                break :read .{ .fetched = sources.items.len };
             };
-            const page_text = std.mem.trim(u8, fetched.content, " \t\r\n");
-            if (page_text.len == 0 or isMissingPage(fetched.title, page_text)) continue;
-            const title = if (fetched.title.len != 0) fetched.title else page.title;
-            try sources.append(temp, .{
-                .id = sources.items.len + 1,
-                .url = url,
-                .title = std.mem.sliceTo(title, '\n'),
-                .content = utf8Prefix(page_text, max_source_bytes),
-                .outline = try documentOutline(temp, page_text),
-            });
-            try source_ids.append(temp, sources.items.len);
+            try fetched_urls.put(temp, url, outcome);
+            candidate.read = outcome;
         }
-        turn.source_ids = source_ids.items;
-        candidates = &.{};
     }
     if (draft) |plan| return renderExplore(allocator, plan, .{}, sources.items, findings.items, research.items, search_id, "Explore reached its turn limit; showing the draft and collected findings.");
     return allocator.dupe(u8, "Explore reached its turn limit before producing a draft.");
@@ -750,7 +782,7 @@ fn renderExplore(
     search_stop: ?[]const u8,
 ) ![]u8 {
     const plan = if (report.revision) |revision| revision.plan else draft;
-    var used: [max_searches * results_per_search]bool = @splat(false);
+    var used: [max_fetches]bool = @splat(false);
     var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
     const writer = &out.writer;
@@ -796,16 +828,39 @@ fn renderExplore(
     if (research.len == 0) try writer.writeAll("\nNo web search was sent.");
     for (research) |turn| {
         try writer.print("\n- {s} “{s}”", .{ @tagName(turn.search.intent), turn.search.query });
-        if (turn.candidates) |count| {
-            try writer.print(" — candidates {d}, fetch attempts {d}, usable pages {d}.", .{
-                count, turn.fetch_attempts, turn.source_ids.len,
-            });
-            for (turn.source_ids) |id| {
-                const page = sources[id - 1];
-                try writer.print("\n  {s}", .{if (page.title.len != 0) page.title else page.url});
-            }
-        } else {
+        const returned = turn.returned orelse {
             try writer.writeAll(" — search failed before returning usable results.");
+            continue;
+        };
+        var selected: usize = 0;
+        var fetch_attempts: usize = 0;
+        var usable: [max_fetches]bool = @splat(false);
+        for (turn.candidates) |candidate| {
+            const outcome = candidate.read orelse continue;
+            selected += 1;
+            switch (outcome) {
+                .fetched, .failed => fetch_attempts += 1,
+                else => {},
+            }
+            switch (outcome) {
+                .fetched, .reused => |id| usable[id - 1] = true,
+                else => {},
+            }
+        }
+        try writer.print(" — returned {d}, candidates {d}, selected {d}, fetch attempts {d}, usable pages {d}.", .{
+            returned, turn.candidates.len, selected, fetch_attempts, std.mem.countScalar(bool, &usable, true),
+        });
+        for (turn.candidates) |candidate| {
+            const outcome = candidate.read orelse continue;
+            const title = std.mem.sliceTo(candidate.preview.title, '\n');
+            try writer.print("\n  [{d}] {s} — ", .{ candidate.id, if (title.len != 0) title else candidate.preview.url });
+            switch (outcome) {
+                .fetched => |id| try writer.print("fetched (source {d})", .{id}),
+                .reused => |id| try writer.print("reused (source {d})", .{id}),
+                .failed => |reason| try writer.print("fetch failed ({s})", .{reason}),
+                .previous_failure => |reason| try writer.print("previous fetch failed ({s})", .{reason}),
+                .skipped => |reason| try writer.print("fetch skipped ({s})", .{reason}),
+            }
         }
     }
     if (search_stop) |reason| try writer.print("\n{s}", .{reason});
