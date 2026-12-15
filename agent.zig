@@ -326,6 +326,110 @@ const ExploreProblem = struct {
     branch: ?usize = null,
 };
 
+// Trace metadata stays out of ExploreProblem, which is sent back to the model.
+// All indices in the trace are one-based except the JSON byte offset.
+const ValidationTrace = union(enum) {
+    json: struct { name: []const u8, byte_offset: usize, line: u64, column: u64, field: ?[]const u8 },
+    action,
+    plan: struct { branches: usize, start_here: ?usize },
+    search,
+    read: struct { candidates: usize },
+    finding: struct { finding_id: usize, field: enum { question, conclusion, evidence } },
+    evidence: struct { finding_id: usize, evidence_index: usize, source_id: usize, quote: ?QuoteTrace = null },
+    revision: struct { finding_id: ?usize = null },
+    example: struct { finding_id: ?usize = null },
+    later: usize,
+    reading: struct { index: usize, branch: usize, branches: usize, finding_id: usize, source_id: usize, valid_read_for: bool },
+};
+
+// Only extract simple field names. Never dump the raw reply on a parse error.
+fn traceJsonField(err: anyerror, consumed: []const u8) ?[]const u8 {
+    if (err != error.UnknownField and err != error.DuplicateField) return null;
+    if (consumed.len < 2 or consumed[consumed.len - 1] != '"') return null;
+    const before = consumed[0 .. consumed.len - 1];
+    const start = std.mem.findScalarLast(u8, before, '"') orelse return null;
+    const field = before[start + 1 ..];
+    if (field.len > 64) return null;
+    for (field) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return null;
+    return field;
+}
+
+const QuoteTrace = struct {
+    preview: []const u8,
+    bytes: usize,
+    valid_source: bool,
+    single_line: bool,
+    content_bytes: ?usize = null,
+    page_bytes: ?usize = null,
+    whitespace_match: bool = false,
+    ascii_case_match: bool = false,
+    beyond_excerpt: bool = false,
+    other_source_id: ?usize = null,
+    preview_candidate_id: ?usize = null,
+};
+
+// Collapse whitespace only for diagnostics. The validator still requires an exact match.
+fn traceWords(text: []const u8, buffer: *[max_source_bytes]u8) ?[]const u8 {
+    var words = std.mem.tokenizeAny(u8, text, " \t\r\n");
+    var len: usize = 0;
+    while (words.next()) |word| {
+        if (len != 0) {
+            if (len == buffer.len) return null;
+            buffer[len] = ' ';
+            len += 1;
+        }
+        if (word.len > buffer.len - len) return null;
+        @memcpy(buffer[len..][0..word.len], word);
+        len += word.len;
+    }
+    return buffer[0..len];
+}
+
+fn inspectQuote(quote: []const u8, id: usize, sources: []const Source, pages: []const []const u8, candidates: []const Candidate) QuoteTrace {
+    var result: QuoteTrace = .{
+        .preview = utf8Prefix(quote, 256),
+        .bytes = quote.len,
+        .valid_source = id > 0 and id <= sources.len,
+        .single_line = std.mem.findAny(u8, quote, "\r\n") == null,
+    };
+    if (std.mem.trim(u8, quote, " \t\r\n").len == 0) return result;
+    if (result.valid_source) {
+        const source = sources[id - 1];
+        const page = pages[id - 1];
+        result.content_bytes = source.content.len;
+        result.page_bytes = page.len;
+        result.beyond_excerpt = page.len > source.content.len and std.mem.find(u8, page, quote) != null and
+            std.mem.find(u8, source.content, quote) == null;
+        var needle: [max_source_bytes]u8 = undefined;
+        var haystack: [max_source_bytes]u8 = undefined;
+        const words = traceWords(quote, &needle);
+        for ([_][]const u8{ source.content, source.outline }) |text| {
+            if (std.ascii.findIgnoreCase(text, quote) != null) result.ascii_case_match = true;
+            if (words) |normalized| {
+                const folded = traceWords(text, &haystack) orelse continue;
+                if (std.mem.find(u8, folded, normalized) != null) result.whitespace_match = true;
+            }
+        }
+    }
+    for (sources) |source| {
+        if (source.id == id) continue;
+        if (std.mem.find(u8, source.content, quote) != null or std.mem.find(u8, source.outline, quote) != null) {
+            result.other_source_id = source.id;
+            break;
+        }
+    }
+    for (candidates) |candidate| {
+        const preview = candidate.preview;
+        if (std.mem.find(u8, preview.snippet orelse "", quote) != null or
+            std.mem.find(u8, preview.summary orelse "", quote) != null)
+        {
+            result.preview_candidate_id = candidate.id;
+            break;
+        }
+    }
+    return result;
+}
+
 fn snapshot(
     allocator: std.mem.Allocator,
     question: []const u8,
@@ -429,6 +533,8 @@ fn explore(
     };
     var draft: ?ExplorePlan = null;
     var sources: std.ArrayList(Source) = .empty;
+    // The arena already owns the fetched text. Keep only slices, outside the model payload.
+    var trace_pages: [max_fetches][]const u8 = undefined;
     var research: std.ArrayList(ResearchTurn) = .empty;
     var findings: std.ArrayList(ResearchFinding) = .empty;
     var candidates: std.ArrayList(Candidate) = .empty;
@@ -497,8 +603,20 @@ fn explore(
         }
         const content = chat.choices[0].message.content orelse "";
         var problem: ?ExploreProblem = null;
-        var reply = std.json.parseFromSliceLeaky(ExploreReply, temp, content, .{}) catch |err| blk: {
+        var detail: ValidationTrace = .action;
+        var scanner = std.json.Scanner.initCompleteInput(temp, content);
+        defer scanner.deinit();
+        var diagnostics: std.json.Diagnostics = .{};
+        if (config.agent.trace) scanner.enableDiagnostics(&diagnostics);
+        var reply = std.json.parseFromTokenSourceLeaky(ExploreReply, temp, &scanner, .{}) catch |err| blk: {
             if (err == error.OutOfMemory) return err;
+            if (config.agent.trace) detail = .{ .json = .{
+                .name = @errorName(err),
+                .byte_offset = scanner.cursor,
+                .line = diagnostics.getLine(),
+                .column = diagnostics.getColumn(),
+                .field = traceJsonField(err, content[0..scanner.cursor]),
+            } };
             problem = .{ .reason = "The reply does not match the Explore JSON format." };
             break :blk ExploreReply{};
         };
@@ -511,20 +629,21 @@ fn explore(
                 problem = .{ .reason = "Propose a draft before discovery." };
             } else if (required_action == .discover and (reply.search == null or reply.search.?.intent != .discover)) {
                 problem = .{ .reason = "Return a discovery search for the draft." };
-            } else if (validateFindings(reply.findings, sources.items)) |issue| {
+            } else if (validateFindings(reply.findings, sources.items, findings.items.len, &detail)) |issue| {
                 problem = issue;
             } else if (reply.plan) |plan| {
-                problem = if (draft == null) validatePlan(plan) else .{ .reason = "Use the report's revision field to update the draft." };
+                problem = if (draft == null) validatePlan(plan, &detail) else .{ .reason = "Use the report's revision field to update the draft." };
             } else if (reply.report) |*report| {
                 if (report.revision) |revision| {
                     if (findings.items.len == 0 and reply.findings.len == 0 and revision.findings.len == 0)
                         report.revision = null;
                 }
                 problem = if (draft) |plan|
-                    validateReport(report.*, plan, findings.items, reply.findings)
+                    validateReport(report.*, plan, findings.items, reply.findings, &detail)
                 else
                     .{ .reason = "Propose a draft before reporting." };
             } else if (reply.read) |ids| {
+                detail = .{ .read = .{ .candidates = candidates.items.len } };
                 if (ids.len > max_reads_per_action) {
                     problem = .{ .reason = "Select at most max_reads_per_action candidate IDs." };
                 } else {
@@ -536,6 +655,7 @@ fn explore(
                     }
                 }
             } else if (reply.search) |*lookup| {
+                detail = .search;
                 lookup.query = std.mem.trim(u8, lookup.query, " \t\r\n");
                 if (search_stop != null or research.items.len == max_searches) {
                     problem = .{ .reason = if (draft == null) "Return a plan with the available material." else "Report with the available material." };
@@ -553,16 +673,29 @@ fn explore(
                 }
             }
         }
-        if (config.agent.trace) traceEvent(io, .{
-            .event = "chat_action",
-            .round = round,
-            .plan = reply.plan != null,
-            .search = reply.search,
-            .read = reply.read,
-            .report = reply.report != null,
-            .findings = reply.findings.len,
-            .problem = problem,
-        });
+        if (config.agent.trace) {
+            if (detail == .evidence) {
+                const failure = &detail.evidence;
+                const finding = reply.findings[failure.finding_id - findings.items.len - 1];
+                const item = finding.evidence[failure.evidence_index - 1];
+                failure.quote = inspectQuote(item.quote, item.source, sources.items, trace_pages[0..sources.items.len], candidates.items);
+            }
+            traceEvent(io, .{
+                .event = "chat_action",
+                .round = round,
+                .plan = reply.plan != null,
+                .search = reply.search,
+                .read = reply.read,
+                .report = reply.report != null,
+                .findings = reply.findings.len,
+                .problem = problem,
+                .repair = repair != null,
+                .required_action = required_action,
+                .sources = sources.items.len,
+                .previous_findings = findings.items.len,
+                .validation = if (problem != null) detail else null,
+            });
+        }
         if (problem) |issue| {
             if (repair != null) {
                 const summary = if (draft != null)
@@ -690,6 +823,7 @@ fn explore(
                     .content = utf8Prefix(page_text, max_source_bytes),
                     .outline = try documentOutline(temp, page_text),
                 });
+                if (config.agent.trace) trace_pages[sources.items.len - 1] = page_text;
                 break :read .{ .fetched = sources.items.len };
             };
             if (config.agent.trace) {
@@ -980,7 +1114,8 @@ fn isParagraph(value: []const u8) bool {
     return std.mem.trim(u8, value, " \t\r\n").len != 0 and std.mem.findAny(u8, value, "\r\n") == null;
 }
 
-fn validatePlan(plan: ExplorePlan) ?ExploreProblem {
+fn validatePlan(plan: ExplorePlan, detail: *ValidationTrace) ?ExploreProblem {
+    detail.* = .{ .plan = .{ .branches = plan.branches.len, .start_here = plan.start_here } };
     if (!isParagraph(plan.current_understanding)) return .{ .reason = "Describe the starting point from the note." };
     if (plan.branches.len > max_branches) return .{ .reason = "Suggest a small set of direct child nodes." };
     if (plan.start_here) |start| {
@@ -996,45 +1131,68 @@ fn validatePlan(plan: ExplorePlan) ?ExploreProblem {
     return null;
 }
 
-fn validateFindings(findings: []const ResearchFinding, sources: []const Source) ?ExploreProblem {
-    for (findings) |finding| {
-        if (!isParagraph(finding.question) or !isParagraph(finding.conclusion) or finding.evidence.len == 0)
+fn validateFindings(findings: []const ResearchFinding, sources: []const Source, previous: usize, detail: *ValidationTrace) ?ExploreProblem {
+    for (findings, previous + 1..) |finding, id| {
+        if (!isParagraph(finding.question) or !isParagraph(finding.conclusion) or finding.evidence.len == 0) {
+            detail.* = .{ .finding = .{
+                .finding_id = id,
+                .field = if (!isParagraph(finding.question)) .question else if (!isParagraph(finding.conclusion)) .conclusion else .evidence,
+            } };
             return .{ .reason = "Each finding needs a question, a concise conclusion, and evidence." };
-        for (finding.evidence) |item| {
-            if (item.source == 0 or item.source > sources.len or !isParagraph(item.quote))
+        }
+        for (finding.evidence, 1..) |item, index| {
+            const location: ValidationTrace = .{ .evidence = .{ .finding_id = id, .evidence_index = index, .source_id = item.source } };
+            if (item.source == 0 or item.source > sources.len or !isParagraph(item.quote)) {
+                detail.* = location;
                 return .{ .reason = "Each evidence quote needs a valid source and a single-line excerpt." };
+            }
             const source = sources[item.source - 1];
-            if (std.mem.find(u8, source.content, item.quote) == null and std.mem.find(u8, source.outline, item.quote) == null)
+            if (std.mem.find(u8, source.content, item.quote) == null and std.mem.find(u8, source.outline, item.quote) == null) {
+                detail.* = location;
                 return .{ .reason = "An evidence quote was not found in the supplied source text or outline." };
+            }
         }
     }
     return null;
 }
 
-fn validateReport(report: ExploreReport, draft: ExplorePlan, previous: []const ResearchFinding, added: []const ResearchFinding) ?ExploreProblem {
+fn validateReport(report: ExploreReport, draft: ExplorePlan, previous: []const ResearchFinding, added: []const ResearchFinding, detail: *ValidationTrace) ?ExploreProblem {
     const finding_count = previous.len + added.len;
     var plan = draft;
     if (report.revision) |revision| {
-        if (validatePlan(revision.plan)) |problem| return problem;
+        if (validatePlan(revision.plan, detail)) |problem| return problem;
+        detail.* = .{ .revision = .{} };
         if (!isParagraph(revision.why))
             return .{ .reason = "Give the revision a nonempty, single-line reason." };
         if (revision.findings.len == 0)
             return .{ .reason = "The revision cites no findings." };
         for (revision.findings) |id| {
+            detail.revision.finding_id = id;
             if (id == 0 or id > finding_count) return .{ .reason = "The revision references an unknown finding." };
         }
         plan = revision.plan;
     }
     if (report.example) |example| {
+        detail.* = .{ .example = .{} };
         if (!isParagraph(example.text)) return .{ .reason = "Keep the example in a single paragraph." };
         for (example.findings) |id| {
+            detail.example.finding_id = id;
             if (id == 0 or id > finding_count) return .{ .reason = "The example references an unknown finding." };
         }
     }
-    for (report.later) |item| {
+    for (report.later, 1..) |item, index| {
+        detail.* = .{ .later = index };
         if (!isParagraph(item)) return .{ .reason = "Keep each deferred question in a single paragraph." };
     }
-    for (report.readings) |reading| {
+    for (report.readings, 1..) |reading, position| {
+        detail.* = .{ .reading = .{
+            .index = position,
+            .branch = reading.branch,
+            .branches = plan.branches.len,
+            .finding_id = reading.finding,
+            .source_id = reading.source,
+            .valid_read_for = isParagraph(reading.read_for),
+        } };
         if (reading.branch == 0 or reading.branch > plan.branches.len)
             return .{ .reason = "Tie each reading to a branch in the final plan." };
         if (reading.finding == 0 or reading.finding > finding_count or !isParagraph(reading.read_for))
