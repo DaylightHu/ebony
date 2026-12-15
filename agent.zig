@@ -298,7 +298,7 @@ const ResearchTurn = struct {
 const ResearchFinding = struct {
     question: []const u8,
     conclusion: []const u8,
-    evidence: []const struct { source: usize, quote: []const u8 },
+    evidence: []struct { source: usize, quote: []const u8 },
 };
 
 const ExploreReport = struct {
@@ -368,23 +368,6 @@ const QuoteTrace = struct {
     preview_candidate_id: ?usize = null,
 };
 
-// Collapse whitespace only for diagnostics. The validator still requires an exact match.
-fn traceWords(text: []const u8, buffer: *[max_source_bytes]u8) ?[]const u8 {
-    var words = std.mem.tokenizeAny(u8, text, " \t\r\n");
-    var len: usize = 0;
-    while (words.next()) |word| {
-        if (len != 0) {
-            if (len == buffer.len) return null;
-            buffer[len] = ' ';
-            len += 1;
-        }
-        if (word.len > buffer.len - len) return null;
-        @memcpy(buffer[len..][0..word.len], word);
-        len += word.len;
-    }
-    return buffer[0..len];
-}
-
 fn inspectQuote(quote: []const u8, id: usize, sources: []const Source, pages: []const []const u8, candidates: []const Candidate) QuoteTrace {
     var result: QuoteTrace = .{
         .preview = utf8Prefix(quote, 256),
@@ -400,15 +383,9 @@ fn inspectQuote(quote: []const u8, id: usize, sources: []const Source, pages: []
         result.page_bytes = page.len;
         result.beyond_excerpt = page.len > source.content.len and std.mem.find(u8, page, quote) != null and
             std.mem.find(u8, source.content, quote) == null;
-        var needle: [max_source_bytes]u8 = undefined;
-        var haystack: [max_source_bytes]u8 = undefined;
-        const words = traceWords(quote, &needle);
         for ([_][]const u8{ source.content, source.outline }) |text| {
             if (std.ascii.findIgnoreCase(text, quote) != null) result.ascii_case_match = true;
-            if (words) |normalized| {
-                const folded = traceWords(text, &haystack) orelse continue;
-                if (std.mem.find(u8, folded, normalized) != null) result.whitespace_match = true;
-            }
+            if (findSpacedQuote(text, quote) != null) result.whitespace_match = true;
         }
     }
     for (sources) |source| {
@@ -1131,6 +1108,39 @@ fn validatePlan(plan: ExplorePlan, detail: *ValidationTrace) ?ExploreProblem {
     return null;
 }
 
+const quote_whitespace = " \t\r\n";
+
+fn matchQuote(source: Source, quote: []const u8) ?[]const u8 {
+    const texts = [_][]const u8{ source.content, source.outline };
+    for (texts) |text| {
+        if (std.mem.find(u8, text, quote)) |start| return text[start..][0..quote.len];
+    }
+    for (texts) |text| {
+        if (findSpacedQuote(text, quote)) |excerpt| return excerpt;
+    }
+    return null;
+}
+
+// Match each run of whitespace against at least one separator in the source.
+// Return a slice of the original text so subsequent turns retain its formatting.
+fn findSpacedQuote(text: []const u8, quote: []const u8) ?[]const u8 {
+    var words = std.mem.tokenizeAny(u8, quote, quote_whitespace);
+    const first = words.next() orelse return null;
+    var offset: usize = 0;
+    search: while (std.mem.findPos(u8, text, offset, first)) |start| {
+        offset = start + 1;
+        var rest = text[start + first.len ..];
+        var remaining = words;
+        while (remaining.next()) |word| {
+            const trimmed = std.mem.trimStart(u8, rest, quote_whitespace);
+            if (trimmed.len == rest.len or !std.mem.startsWith(u8, trimmed, word)) continue :search;
+            rest = trimmed[word.len..];
+        }
+        return text[start .. text.len - rest.len];
+    }
+    return null;
+}
+
 fn validateFindings(findings: []const ResearchFinding, sources: []const Source, previous: usize, detail: *ValidationTrace) ?ExploreProblem {
     for (findings, previous + 1..) |finding, id| {
         if (!isParagraph(finding.question) or !isParagraph(finding.conclusion) or finding.evidence.len == 0) {
@@ -1140,17 +1150,17 @@ fn validateFindings(findings: []const ResearchFinding, sources: []const Source, 
             } };
             return .{ .reason = "Each finding needs a question, a concise conclusion, and evidence." };
         }
-        for (finding.evidence, 1..) |item, index| {
+        for (finding.evidence, 1..) |*item, index| {
             const location: ValidationTrace = .{ .evidence = .{ .finding_id = id, .evidence_index = index, .source_id = item.source } };
-            if (item.source == 0 or item.source > sources.len or !isParagraph(item.quote)) {
+            if (item.source == 0 or item.source > sources.len or std.mem.trim(u8, item.quote, quote_whitespace).len == 0) {
                 detail.* = location;
-                return .{ .reason = "Each evidence quote needs a valid source and a single-line excerpt." };
+                return .{ .reason = "Each evidence quote needs a valid source and a nonempty excerpt." };
             }
             const source = sources[item.source - 1];
-            if (std.mem.find(u8, source.content, item.quote) == null and std.mem.find(u8, source.outline, item.quote) == null) {
+            item.quote = matchQuote(source, item.quote) orelse {
                 detail.* = location;
                 return .{ .reason = "An evidence quote was not found in the supplied source text or outline." };
-            }
+            };
         }
     }
     return null;
