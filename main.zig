@@ -331,10 +331,13 @@ pub fn main(init: std.process.Init) !void {
         });
 
         const event_key: ?[]const u8 = while (true) {
-            const key_bytes = if (reader.interface.bufferedLen() > 0 or try input.waitForInput(fd, 100))
+            var key_bytes = if (reader.interface.bufferedLen() > 0 or try input.waitForInput(fd, 100))
                 utf8Input.push(try reader.interface.takeByte())
             else
                 null;
+            if (currentMode == .agent and key_bytes != null and key_bytes.?[0] == '\x1b') {
+                key_bytes = try input.agentEscape(&reader.interface, fd);
+            }
             const size = try renderer.getScreenSize();
             const agent_updated = agentState.poll(io, allocator);
             if (key_bytes != null or !std.meta.eql(ws, size) or agent_updated) {
