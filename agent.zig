@@ -1,5 +1,6 @@
 const std = @import("std");
 const evidence = @import("evidence.zig");
+const knowledge = @import("knowledge.zig");
 const graph = @import("graph.zig");
 
 const Provider = struct {
@@ -32,6 +33,8 @@ const ProviderConnection = struct {
     }
 };
 
+const ContextMode = enum { full, compact };
+
 const FetchProvider = enum { deepseek, lightpanda };
 
 pub const Config = struct {
@@ -42,7 +45,9 @@ pub const Config = struct {
         max_output_tokens: u32 = default_max_output_tokens,
         model_output_limits: std.json.ArrayHashMap(u32) = .{},
         trace: bool = false,
+        context_mode: ContextMode = .compact,
     } = .{},
+    knowledge: knowledge.Config = .{},
     websearch: struct {
         provider: ?[]const u8 = null,
     } = .{},
@@ -170,6 +175,8 @@ const max_searches = 3;
 const candidates_per_search = 15;
 const max_reads_per_action = 3;
 const max_fetches = max_searches * max_reads_per_action;
+const max_sources = max_fetches + knowledge.max_matches;
+const max_active_sources = 2;
 const max_branches = 24;
 const max_source_bytes = 8 * 1024;
 const max_context_bytes = 8 * 1024;
@@ -249,44 +256,88 @@ const explore_prompt =
     \\Do not invent sources or write code.
 ;
 
+const compact_prompt =
+    \\Some sources are listed without passage text. Inspect a listed source to
+    \\activate its window. Up to two recently opened sources stay active.
+    \\Use inspected_from to avoid rereading windows unless you need them visible
+    \\to record a specific finding. Read only candidates without a read outcome.
+    \\For fetched or reused candidates, inspect the source ID in the outcome.
+    \\If an attempt would repeat work without addressing an unresolved question,
+    \\record any supported conclusion or finish with what you have.
+;
+
+const local_prompt =
+    \\Local sources are notes and documents selected from the user's reference
+    \\directory. Evaluate what they support and flag conflicts or uncertainty.
+    \\Record supported findings from them before looking elsewhere when useful.
+    \\Keep local paths and private details or excerpts out of public web queries.
+;
+
 const Source = struct {
     id: usize,
-    url: []const u8,
+    url: []const u8 = "",
+    local_path: ?[]const u8 = null,
     title: []const u8,
     document: evidence.Document,
     window_from: usize = 1,
+    active_round: usize = 0,
+    inspected_from: [max_inspects]usize = undefined,
+    inspected_count: usize = 0,
 };
 
 const SourceView = struct {
     id: usize,
-    url: []const u8,
+    url: ?[]const u8,
+    local_path: ?[]const u8 = null,
     title: []const u8,
     passage_count: usize,
     sections: []const evidence.Section,
     sections_truncated: bool,
     passages: []const evidence.PassageView,
     next: ?usize,
+    window_from: ?usize = null,
+    inspected_from: ?[]const usize = null,
 };
 
-fn buildSourceViews(arena: std.mem.Allocator, sources: []const Source) ![]const SourceView {
+fn buildSourceViews(arena: std.mem.Allocator, sources: []const Source, mode: ContextMode) ![]const SourceView {
     const views = try arena.alloc(SourceView, sources.len);
-    for (sources, views) |source, *view| {
+    var active: std.StaticBitSet(max_sources) = .empty;
+    if (mode == .compact) {
+        for (0..@min(max_active_sources, sources.len)) |_| {
+            var best: ?usize = null;
+            for (sources, 0..) |source, i| {
+                if (active.isSet(i)) continue;
+                if (best == null or source.active_round > sources[best.?].active_round) best = i;
+            }
+            active.set(best.?);
+        }
+    }
+    for (sources, views, 0..) |*source, *view, i| {
         const doc = source.document;
-        const window = try doc.window(arena, source.window_from, max_source_bytes);
-        // Bound the outline separately, even for pages made entirely of headings.
-        const sections = try arena.alloc(evidence.Section, @min(64, doc.sections.len));
+        const opened = mode == .full or active.isSet(i);
+        const window: evidence.Window = if (opened)
+            try doc.window(arena, source.window_from, max_source_bytes)
+        else
+            .{ .passages = &.{}, .next = null };
+        const sections = try arena.alloc(evidence.Section, @min(if (opened) @as(usize, 64) else 12, doc.sections.len));
         for (sections, doc.sections[0..sections.len]) |*dest, section| {
             dest.* = .{ .title = utf8Prefix(section.title, 128), .from = section.from };
         }
         view.* = .{
             .id = source.id,
-            .url = source.url,
+            .url = if (source.local_path != null) null else if (mode == .compact) utf8Prefix(source.url, 512) else source.url,
+            .local_path = source.local_path,
             .title = utf8Prefix(source.title, 256),
             .passage_count = doc.passages.len,
             .sections = sections,
             .sections_truncated = sections.len < doc.sections.len,
             .passages = window.passages,
             .next = window.next,
+            .window_from = if (mode == .compact and opened) source.window_from else null,
+            .inspected_from = if (mode == .compact and source.inspected_count != 0)
+                try arena.dupe(usize, source.inspected_from[0..source.inspected_count])
+            else
+                null,
         };
     }
     return views;
@@ -667,6 +718,22 @@ fn snapshot(
     }, .{});
 }
 
+fn compactResearch(arena: std.mem.Allocator, research: []const ResearchTurn) ![]const ResearchTurn {
+    const turns = try arena.dupe(ResearchTurn, research);
+    for (turns) |*turn| {
+        const candidates = try arena.dupe(Candidate, turn.candidates);
+        for (candidates) |*candidate| {
+            const preview = &candidate.preview;
+            preview.url = utf8Prefix(preview.url, 512);
+            preview.title = utf8Prefix(preview.title, 256);
+            preview.snippet = if (preview.snippet orelse preview.summary) |snippet| utf8Prefix(snippet, 512) else null;
+            preview.summary = null;
+        }
+        turn.candidates = candidates;
+    }
+    return turns;
+}
+
 fn modelContext(arena: std.mem.Allocator, state: *const ResearchState, views: []const SourceView, research: []const ResearchTurn, required: ?RequiredAction, search_stop: ?[]const u8, fetch_stop: ?[]const u8, fetches: usize, turns_left: usize) ![]const u8 {
     const FindingView = struct { id: usize, question: []const u8, conclusion: []const u8, evidence: []const evidence.Ref };
     const saved = try arena.alloc(FindingView, state.findings.items.len);
@@ -692,6 +759,38 @@ fn modelContext(arena: std.mem.Allocator, state: *const ResearchState, views: []
     }, .{ .emit_null_optional_fields = false });
 }
 
+fn contextStats(system: []const u8, user: []const u8, views: []const SourceView, research: []const ResearchTurn) struct {
+    system_bytes: usize,
+    user_bytes: usize,
+    active_sources: usize,
+    passage_bytes: usize,
+    candidates: usize,
+    candidate_text_bytes: usize,
+} {
+    var active: usize = 0;
+    var passage_bytes: usize = 0;
+    for (views) |view| {
+        if (view.passages.len != 0) active += 1;
+        for (view.passages) |p| passage_bytes += p.text.len;
+    }
+    var candidates: usize = 0;
+    var candidate_bytes: usize = 0;
+    for (research) |turn| for (turn.candidates) |c| {
+        candidates += 1;
+        candidate_bytes += c.preview.title.len + c.preview.url.len +
+            (if (c.preview.snippet) |snippet| snippet.len else 0) +
+            (if (c.preview.summary) |summary| summary.len else 0);
+    };
+    return .{
+        .system_bytes = system.len,
+        .user_bytes = user.len,
+        .active_sources = active,
+        .passage_bytes = passage_bytes,
+        .candidates = candidates,
+        .candidate_text_bytes = candidate_bytes,
+    };
+}
+
 fn explore(
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -704,6 +803,7 @@ fn explore(
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const temp = arena.allocator();
+    const explore_start = std.Io.Clock.awake.now(io);
 
     const selected = config.agent.model;
     const slash = std.mem.findScalar(u8, selected, '/') orelse return error.ExpectedProviderAndModel;
@@ -717,9 +817,20 @@ fn explore(
 
     const model = try ProviderConnection.init(temp, config, provider_id);
     const chat_uri = try std.Uri.parse(try std.fmt.allocPrint(temp, "{s}/chat/completions", .{model.base}));
+    const mode = config.agent.context_mode;
+    const local_enabled = config.knowledge.directory != null;
+    const system_prompt = try std.mem.concat(temp, u8, &.{
+        explore_prompt,
+        if (mode == .compact) "\n" ++ compact_prompt else "",
+        if (local_enabled) "\n" ++ local_prompt else "",
+    });
     const search_id = config.websearch.provider orelse if (std.mem.eql(u8, provider_id, "deepseek")) provider_id else "none";
     var search_stop: ?[]const u8 = null;
     const web = blk: {
+        if (local_enabled and config.knowledge.mode == .local_only) {
+            search_stop = "The knowledge directory is configured for local-only research.";
+            break :blk null;
+        }
         if (!std.mem.eql(u8, search_id, "deepseek")) {
             search_stop = if (config.websearch.provider != null)
                 "The configured web search provider is unsupported."
@@ -736,7 +847,7 @@ fn explore(
     };
     const search_uri = if (web) |connection| try toolUri(temp, connection, "search") else null;
     var fetch_stop: ?[]const u8 = null;
-    const fetch_backend = FetchBackend.init(temp, config, environ) catch |err| blk: {
+    const fetch_backend = if (web == null) null else FetchBackend.init(temp, config, environ) catch |err| blk: {
         if (err == error.OutOfMemory) return err;
         fetch_stop = try std.fmt.allocPrint(temp, "Could not configure web fetch ({s}).", .{@errorName(err)});
         break :blk null;
@@ -767,29 +878,66 @@ fn explore(
     };
     var state: ResearchState = .{};
     var sources: std.ArrayList(Source) = .empty;
+    if (config.knowledge.directory) |directory| {
+        const Task = struct { question: []const u8, node: []const u8 };
+        const task = try std.json.parseFromSliceLeaky(Task, temp, context, .{ .ignore_unknown_fields = true });
+        const title = referenceTitle("", task.node, "");
+        const matches = try knowledge.find(io, temp, allocator, directory, task.question, title);
+        for (matches.matches) |match| {
+            try sources.append(temp, .{
+                .id = sources.items.len + 1,
+                .local_path = match.path,
+                .title = referenceTitle("", match.document.text, match.path),
+                .document = match.document,
+                .window_from = match.from,
+            });
+        }
+        if (config.agent.trace) traceEvent(io, .{ .event = "knowledge_lookup", .matched = matches.matches.len, .scan_limited = matches.limited, .mode = config.knowledge.mode });
+    }
+    const local_sources = sources.items.len;
+    var completed_report: ?ExploreReport = null;
+    var last_round: usize = 0;
+    defer if (config.agent.trace) {
+        const revision = if (completed_report) |report| report.revision else null;
+        const plan = if (revision) |result| result.plan else state.draft;
+        traceEvent(io, .{
+            .event = "explore_result",
+            .round = last_round,
+            .status = if (completed_report != null) "report" else "ended_without_report",
+            .revised = revision != null,
+            .branches = if (plan) |p| p.branches.len else 0,
+            .findings = state.findings.items.len,
+            .readings = if (completed_report) |r| r.readings.len else 0,
+            .local_sources = local_sources,
+            .web_sources = sources.items.len - local_sources,
+            .elapsed_ms = explore_start.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds(),
+        });
+    };
     var research: std.ArrayList(ResearchTurn) = .empty;
     var candidates: std.ArrayList(Candidate) = .empty;
     // Research turns keep slices into the candidate list.
     try candidates.ensureTotalCapacity(temp, max_searches * candidates_per_search);
     var fetched_urls: std.StringHashMapUnmanaged(ReadOutcome) = .empty;
     for (1..max_model_turns + 1) |round| {
+        last_round = round;
         // Only the parsed response, documents and committed state survive a turn.
         var request_arena = std.heap.ArenaAllocator.init(allocator);
         defer request_arena.deinit();
         const request = request_arena.allocator();
         const required_action: ?RequiredAction = required: {
             if (state.draft == null) break :required .plan;
-            if (web != null and research.items.len == 0 and search_stop == null) break :required .discover;
+            if (local_sources == 0 and web != null and research.items.len == 0 and search_stop == null) break :required .discover;
             if (round >= max_model_turns - 1 or (state.repair != null and state.repair.?.report_only)) break :required .report;
             break :required null;
         };
-        const views = try buildSourceViews(request, sources.items);
-        const material = try modelContext(request, &state, views, research.items, required_action, search_stop, fetch_stop, fetched_urls.count(), max_model_turns - round);
+        const views = try buildSourceViews(request, sources.items, mode);
+        const model_research = if (mode == .compact) try compactResearch(request, research.items) else research.items;
+        const material = try modelContext(request, &state, views, model_research, required_action, search_stop, fetch_stop, fetched_urls.count(), max_model_turns - round);
         const user_content = try std.fmt.allocPrint(request, "Task (json):\n{s}\nSearch material (json):\n{s}", .{ context, material });
         const chat_payload = try std.json.Stringify.valueAlloc(request, .{
             .model = model_id,
             .messages = .{
-                .{ .role = "system", .content = explore_prompt },
+                .{ .role = "system", .content = system_prompt },
                 .{ .role = "user", .content = user_content },
             },
             .response_format = .{ .type = "json_object" },
@@ -815,6 +963,9 @@ fn explore(
         if (config.agent.trace) traceEvent(io, .{
             .event = "chat_response",
             .round = round,
+            .model = selected,
+            .context_mode = mode,
+            .context = contextStats(system_prompt, user_content, views, model_research),
             .request_id = if (chat.id == .string) chat.id.string else null,
             .finish_reason = if (chat.choices.len > 0) chat.choices[0].finish_reason else null,
             .max_tokens = max_tokens,
@@ -834,6 +985,7 @@ fn explore(
         const previous_count = state.findings.items.len;
         const current_turn: Turn = .{
             .required = required_action,
+            .round = round,
             .views = views,
             .research = research.items,
             .candidate_count = candidates.items.len,
@@ -868,8 +1020,11 @@ fn explore(
         if (reply.record != null or reply.inspect != null) continue;
         state.record_result = null;
         if (reply.plan != null) continue;
-        if (reply.report) |report|
-            return renderExplore(allocator, state.draft.?, report, sources.items, state.findings.items, candidates.items, null);
+        if (reply.report) |report| {
+            const result = try renderExplore(allocator, state.draft.?, report, sources.items, state.findings.items, candidates.items, null);
+            completed_report = report;
+            return result;
+        }
 
         if (reply.search) |lookup| {
             try research.append(temp, .{ .search = lookup });
@@ -973,6 +1128,7 @@ fn explore(
                     .url = url,
                     .title = std.mem.sliceTo(title, '\n'),
                     .document = try evidence.index(temp, fetched.content),
+                    .active_round = round,
                 });
                 break :read .{ .fetched = sources.items.len };
             };
@@ -1296,6 +1452,7 @@ fn validateReport(report: ExploreReport, draft: ExplorePlan, findings: []const R
 
 const Turn = struct {
     required: ?RequiredAction = null,
+    round: usize = 0,
     views: []const SourceView = &.{},
     research: []const ResearchTurn = &.{},
     candidate_count: usize = 0,
@@ -1325,6 +1482,12 @@ fn applyAction(arena: std.mem.Allocator, state: *ResearchState, sources: []Sourc
         if (source.document.resolve(request.from) == null)
             return .{ .code = "unknown_passage", .field = "inspect.from", .source = request.source, .passage = request.from, .reason = "Choose a starting passage within passage_count." };
         source.window_from = request.from;
+        source.active_round = turn.round;
+        const inspected = source.inspected_from[0..source.inspected_count];
+        if (std.mem.findScalar(usize, inspected, request.from) == null) {
+            source.inspected_from[source.inspected_count] = request.from;
+            source.inspected_count += 1;
+        }
         state.inspects += 1;
     } else if (reply.record) |batch| {
         if (state.records >= max_record_actions) return .{ .code = "record_limit", .field = "record", .reason = "No record actions remain. Report using saved findings." };
@@ -1403,10 +1566,14 @@ fn renderExplore(
     if (notice) |message| try writer.print("\n\n{s}", .{message});
     if (sources.len != 0) try writer.writeAll("\n\nReferences");
     for (sources) |source| {
-        try writer.print("\n\n[{d}] Read — {s}\n    ", .{
-            source.id, referenceTitle(source.title, source.document.text, source.url),
-        });
-        try writeReferenceLink(allocator, &out, &links, source.url);
+        if (source.local_path) |path| {
+            try writer.print("\n\n[{d}] Local — {s}\n    {s}", .{ source.id, source.title, path });
+        } else {
+            try writer.print("\n\n[{d}] Read — {s}\n    ", .{
+                source.id, referenceTitle(source.title, source.document.text, source.url),
+            });
+            try writeReferenceLink(allocator, &out, &links, source.url);
+        }
         try writeReferenceFindings(writer, source, findings);
         for (report.readings) |reading| {
             if (reading.source != source.id) continue;
@@ -1480,7 +1647,7 @@ fn writeReferenceFindings(writer: *std.Io.Writer, source: Source, findings: []co
     const source_id = source.id;
     var has_findings = false;
     for (findings, 1..) |finding, finding_id| {
-        var evidence_sources: std.StaticBitSet(max_fetches) = .empty;
+        var evidence_sources: std.StaticBitSet(max_sources) = .empty;
         for (finding.evidence) |item| evidence_sources.set(item.source - 1);
         if (!evidence_sources.isSet(source_id - 1)) continue;
         if (!has_findings) {
@@ -1515,7 +1682,7 @@ const test_plan =
 fn testStep(arena: std.mem.Allocator, state: *ResearchState, sources: []Source, content: []const u8) !?ExploreProblem {
     var reply: ExploreReply = .{};
     return applyAction(arena, state, sources, .{
-        .views = try buildSourceViews(arena, sources),
+        .views = try buildSourceViews(arena, sources, .full),
         .required = if (state.draft == null) .plan else null,
     }, content, &reply);
 }
@@ -1534,7 +1701,7 @@ test "six findings, one invisible reference, stable IDs, local inspect and recov
     var sources = [_]Source{try testSource(a, 1, page)};
     var state: ResearchState = .{};
     try std.testing.expect(try testStep(a, &state, &sources, test_plan) == null);
-    const views = try buildSourceViews(a, &sources);
+    const views = try buildSourceViews(a, &sources, .full);
     try std.testing.expectEqual(6, views[0].next.?);
     try std.testing.expectEqual(7, views[0].sections[0].from);
     const payload = try modelContext(a, &state, views, &.{}, null, null, null, 1, 10);
@@ -1622,7 +1789,7 @@ test "item schema failures including legacy fields and duplicate keys stay local
     try std.testing.expectEqual(3, r.rejected[0].evidence_index.?);
     for ([_][]const u8{ "UnknownField", "invalid_id", "unknown_source", "unknown_passage", "unknown_passage", "unknown_source", "DuplicateField", "invalid_finding", "invalid_finding", "invalid_text", "UnknownField" }, r.rejected) |code, problem|
         try std.testing.expectEqualStrings(code, problem.code);
-    const payload = try modelContext(a, &state, try buildSourceViews(a, &sources), &.{}, null, null, null, 1, 3);
+    const payload = try modelContext(a, &state, try buildSourceViews(a, &sources, .full), &.{}, null, null, null, 1, 3);
     try std.testing.expect(std.mem.find(u8, payload, "record_result") != null);
     try std.testing.expect(std.mem.find(u8, payload, "ncclSend") == null);
 }
@@ -1761,4 +1928,62 @@ test "discovery, candidate selection and report repair respect required actions"
     try std.testing.expectEqual(2, (try applyAction(a, &state, &.{}, .{ .candidate_count = 1 }, read, &reply)).?.index.?);
     reply = .{};
     try std.testing.expectEqualStrings("report_required", (try applyAction(a, &state, &.{}, .{ .required = .report }, read, &reply)).?.code);
+}
+
+test "compact views keep two latest windows and inspect reopens an inactive source" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var sources = [_]Source{
+        try testSource(a, 1, "one"),
+        try testSource(a, 2, "two"),
+        try testSource(a, 3, "three"),
+    };
+    sources[1].active_round = 2;
+    sources[2].active_round = 3;
+    const before = try buildSourceViews(a, &sources, .compact);
+    try std.testing.expectEqual(3, before.len);
+    try std.testing.expectEqual(0, before[0].passages.len);
+    try std.testing.expectEqual(1, before[0].passage_count);
+    try std.testing.expectEqual(1, (try buildSourceViews(a, &sources, .full))[0].passages.len);
+    const finding: ResearchFinding = .{
+        .question = "A",
+        .conclusion = "B",
+        .evidence = &.{.{ .source = 1, .passage = 1 }},
+    };
+    try std.testing.expectEqualStrings("passage_not_visible", validateFinding(finding, before).?.code);
+
+    var state: ResearchState = .{};
+    var reply: ExploreReply = .{};
+    try std.testing.expect(try applyAction(a, &state, &sources, .{ .views = before, .round = 4 }, "{\"inspect\":{\"source\":1,\"from\":1}}", &reply) == null);
+    const after = try buildSourceViews(a, &sources, .compact);
+    try std.testing.expectEqualStrings("one", after[0].passages[0].text);
+    try std.testing.expectEqual(0, after[1].passages.len);
+    try std.testing.expectEqualSlices(usize, &.{1}, after[0].inspected_from.?);
+    try std.testing.expect(validateFinding(finding, after) == null);
+    try std.testing.expect(validateFinding(finding, before) != null);
+}
+
+test "compact candidate previews preserve IDs, outcomes and UTF-8" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var long: [513]u8 = undefined;
+    for (0..171) |i| @memcpy(long[3 * i ..][0..3], "图");
+    const research = [_]ResearchTurn{.{
+        .search = .{ .intent = .discover, .question = "A", .query = "B" },
+        .candidates = &.{
+            .{ .id = 1, .preview = .{ .url = "https://example.org", .title = "Title", .snippet = &long, .summary = "Omit this" }, .read = .{ .fetched = 3 } },
+            .{ .id = 2, .preview = .{ .url = "https://example.org", .title = "Other", .summary = "Fallback" } },
+        },
+    }};
+    const compact = try compactResearch(a, &research);
+    const first = compact[0].candidates[0];
+    try std.testing.expectEqual(1, first.id);
+    try std.testing.expectEqual(3, first.read.?.fetched);
+    try std.testing.expectEqual(510, first.preview.snippet.?.len);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(first.preview.snippet.?));
+    try std.testing.expect(first.preview.summary == null);
+    try std.testing.expectEqualStrings("Fallback", compact[0].candidates[1].preview.snippet.?);
+    try std.testing.expectEqualStrings("Omit this", research[0].candidates[0].preview.summary.?);
 }
