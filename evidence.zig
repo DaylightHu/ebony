@@ -1,6 +1,3 @@
-//! Immutable, one-based passage index. The caller owns the UTF-8 bytes and
-//! keeps them alive for the lifetime of the index and its borrowed views.
-//! All metadata and windows are allocated from the caller's arena.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
