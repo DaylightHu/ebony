@@ -165,6 +165,7 @@ pub const Frame = struct {
     text_cursor: usize = 0,
     message: []const u8 = "",
     geometry_revision: u64 = 0,
+    agent_full_width: bool = false,
     agent_question: []const u8 = "",
     agent_model: []const u8 = "",
     agent_message: []const u8 = "",
@@ -468,12 +469,12 @@ fn drawBox(
     if (visible.bottom == bounds.bottom) drawHorizontal(frame, bounds.bottom, visible, bounds, border, false, color);
 }
 
-fn dividerColumn(ws: std.posix.winsize, current_mode: Mode) u16 {
-    return if (current_mode == .agent and ws.col < 72) 0 else graphCols(ws, .normal) + 1;
+fn dividerColumn(ws: std.posix.winsize, current_mode: Mode, agent_full_width: bool) u16 {
+    return if (current_mode == .agent and (agent_full_width or ws.col < 72)) 0 else graphCols(ws, .normal) + 1;
 }
 
 fn drawTextFrame(target: TextFrame, ws: std.posix.winsize, frame: Frame, editor_top: *usize) !Cursor {
-    const divider_col: i64 = dividerColumn(ws, frame.current_mode);
+    const divider_col: i64 = dividerColumn(ws, frame.current_mode, frame.agent_full_width);
     const pane_col = divider_col + 1;
     if (frame.current_mode != .graph and divider_col > 0) {
         for (0..ws.row) |y| target.putGlyph(@intCast(y + 1), divider_col, heavyBorder.vertical, 1, .default);
@@ -532,8 +533,8 @@ fn agentReplyRows(ws: std.posix.winsize, width: usize) u16 {
     return if (ws.row > agent_box_height and width >= 12) ws.row - agent_box_height else ws.row -| 1;
 }
 
-pub fn agentReplyLimit(ws: std.posix.winsize, reply: []const u8) !usize {
-    const width = ws.col -| dividerColumn(ws, .agent);
+pub fn agentReplyLimit(ws: std.posix.winsize, reply: []const u8, full_width: bool) !usize {
+    const width = ws.col -| dividerColumn(ws, .agent, full_width);
     var lines = text.VisualLines.init(reply, width);
     var rows: usize = 0;
     while (try lines.next()) |_| rows += 1;
@@ -543,7 +544,7 @@ pub fn agentReplyLimit(ws: std.posix.winsize, reply: []const u8) !usize {
 fn drawAgentPane(target: TextFrame, ws: std.posix.winsize, pane_col: i64, frame: Frame) !Cursor {
     const pane_width: usize = @intCast(ws.col - pane_col + 1);
     const reply_end = agentReplyRows(ws, pane_width) + 1;
-    const scroll = if (frame.agent_reply_scroll == 0) 0 else @min(frame.agent_reply_scroll, try agentReplyLimit(ws, frame.agent_message));
+    const scroll = if (frame.agent_reply_scroll == 0) 0 else @min(frame.agent_reply_scroll, try agentReplyLimit(ws, frame.agent_message, frame.agent_full_width));
     try drawContent(target, 1, reply_end, pane_col, pane_width, frame.agent_message, scroll, target.reply_links);
     if (reply_end < ws.row) {
         var lines: [agent_input_rows][]const u8 = undefined;

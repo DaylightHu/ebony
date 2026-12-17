@@ -154,17 +154,55 @@ pub const State = struct {
         return true;
     }
 
-    pub fn clear(self: *State, io: std.Io, allocator: std.mem.Allocator) void {
+    fn deinit(self: *State, io: std.Io, allocator: std.mem.Allocator) void {
         if (self.pending) |*pending| {
             if (pending.future.cancel(io)) |reply| reply.deinit(allocator) else |_| {}
             allocator.free(pending.context);
-            self.pending = null;
         }
         if (self.result) |reply| reply.deinit(allocator);
-        self.result = null;
-        self.message = "";
-        self.question.clearRetainingCapacity();
-        self.reply_scroll = 0;
+        self.question.deinit(allocator);
+    }
+};
+
+pub const Sessions = struct {
+    config: anyerror!Config,
+    environ: *const std.process.Environ.Map,
+    by_node: std.AutoHashMapUnmanaged(u64, *State) = .empty,
+
+    pub fn open(self: *Sessions, allocator: std.mem.Allocator, node_id: u64) !*State {
+        if (self.by_node.get(node_id)) |state| return state;
+
+        // An in-flight Explore holds a pointer to State.finished.
+        const state = try allocator.create(State);
+        errdefer allocator.destroy(state);
+        state.* = .{ .config = self.config, .environ = self.environ };
+        try self.by_node.put(allocator, node_id, state);
+        return state;
+    }
+
+    pub fn poll(self: *Sessions, io: std.Io, allocator: std.mem.Allocator, visible: ?*State) bool {
+        var visible_updated = false;
+        var states = self.by_node.valueIterator();
+        while (states.next()) |entry| {
+            const state = entry.*;
+            if (state.poll(io, allocator) and state == visible) visible_updated = true;
+        }
+        return visible_updated;
+    }
+
+    pub fn remove(self: *Sessions, io: std.Io, allocator: std.mem.Allocator, node_id: u64) void {
+        const entry = self.by_node.fetchRemove(node_id) orelse return;
+        entry.value.deinit(io, allocator);
+        allocator.destroy(entry.value);
+    }
+
+    pub fn deinit(self: *Sessions, io: std.Io, allocator: std.mem.Allocator) void {
+        var states = self.by_node.valueIterator();
+        while (states.next()) |entry| {
+            entry.*.deinit(io, allocator);
+            allocator.destroy(entry.*);
+        }
+        self.by_node.deinit(allocator);
     }
 };
 

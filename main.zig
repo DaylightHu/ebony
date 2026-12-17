@@ -11,6 +11,12 @@ const Node = graph.Node;
 const Canvas = @import("canvas.zig").Canvas;
 const Mode = mode.Mode;
 
+const AgentView = struct {
+    node: *const Node,
+    state: *agent.State,
+    return_mode: Mode,
+};
+
 fn processKeyPress(
     keyBytes: []const u8, 
     nodes: *std.ArrayList(*Node), 
@@ -23,11 +29,25 @@ fn processKeyPress(
     nextId: *u64,
     editMessage: *[]const u8,
     geometry: *graph.GeometryRevision,
-    agentState: *agent.State,
+    sessions: *agent.Sessions,
+    agent_view: *?AgentView,
     io: std.Io,
     ws: std.posix.winsize,
     ) !bool {
     const key = keyBytes[0];
+    if (key == 'g' and (currentMode.* == .graph or currentMode.* == .normal)) {
+        const node = if (currentMode.* == .graph)
+            graph.getNodeAtCursor(nodes, canvas.cursor) catch return false
+        else
+            activeNode.* orelse return false;
+        agent_view.* = .{
+            .node = node,
+            .state = try sessions.open(allocator, node.id),
+            .return_mode = currentMode.*,
+        };
+        mode.changeMode(currentMode, .agent);
+        return false;
+    }
     switch (currentMode.*) {
         .graph => {
             switch(key) {
@@ -51,6 +71,7 @@ fn processKeyPress(
                     const node = graph.removeNodeAtCursor(nodes, canvas.cursor, geometry) catch return false;
                     if (activeNode.* == node) activeNode.* = null;
                     if (pendingMove.* == node) pendingMove.* = null;
+                    sessions.remove(io, allocator, node.id);
                     graph.destroyNode(node, allocator);
                 },
                 'x' => {
@@ -86,7 +107,6 @@ fn processKeyPress(
                 "";
         
             switch (key) {
-                'g' => mode.changeMode(currentMode, .agent),
                 'i' => {
                     if (currentMode.* == .normal)
                         mode.changeMode(currentMode, .insert);
@@ -205,16 +225,18 @@ fn processKeyPress(
             }            
         },
         .agent => {
+            const view = agent_view.*.?;
+            const agentState = view.state;
             if (agentState.pending != null and key != '\x1b') return false;
             switch (key) {
                 '\x1b' => {
-                    agentState.clear(io, allocator);
-                    mode.changeMode(currentMode, .normal);
+                    agent_view.* = null;
+                    mode.changeMode(currentMode, view.return_mode);
                 },
-                '\r' => agentState.submit(io, allocator, activeNode.* orelse return false, nodes.items),
+                '\r' => agentState.submit(io, allocator, view.node, nodes.items),
                 '\n', 0x0b, 0x04, 0x15 => { // Ctrl+J / Ctrl+K, with Ctrl+D / Ctrl+U as aliases.
                     const reply = agentState.result orelse return false;
-                    const limit = try renderer.agentReplyLimit(ws, reply.text);
+                    const limit = try renderer.agentReplyLimit(ws, reply.text, view.return_mode == .graph);
                     const top = @min(agentState.reply_scroll, limit);
                     agentState.reply_scroll = if (key == '\n' or key == 0x04) @min(top + 1, limit) else top -| 1;
                 },
@@ -286,14 +308,12 @@ pub fn main(init: std.process.Init) !void {
     var textCursor: usize = 0;
     var editMessage: []const u8 = "";
     var utf8Input: input.Utf8Input = .{};
-    var agentState: agent.State = .{
+    var sessions: agent.Sessions = .{
         .config = agent.loadConfig(io, init.arena.allocator(), init.environ_map),
         .environ = init.environ_map,
     };
-    defer {
-        agentState.clear(io, allocator);
-        agentState.question.deinit(allocator);
-    }
+    defer sessions.deinit(io, allocator);
+    var agent_view: ?AgentView = null;
                
     try renderer.initScreen(io);
     defer renderer.deinitScreen(io) catch {};
@@ -312,8 +332,7 @@ pub fn main(init: std.process.Init) !void {
             if (activeNode) |node| view.keepVisible(node.pos, ws.col / 2, ws.row);
         }
 
-        const reply = if (agentState.message.len == 0) agentState.result else null;
-        try display.present(&writer.interface, ws, .{
+        var frame: renderer.Frame = .{
             .nodes = nodes.items,
             .current_mode = currentMode,
             .moving_node = if (currentMode == .graph) pendingMove else null,
@@ -322,13 +341,20 @@ pub fn main(init: std.process.Init) !void {
             .text_cursor = textCursor,
             .message = editMessage,
             .geometry_revision = geometry.value,
-            .agent_question = agentState.question.items,
-            .agent_model = if (agentState.config) |config| config.agent.model else |_| "",
-            .agent_message = if (reply) |result| result.text else agentState.message,
-            .agent_reply_links = if (reply) |result| result.links else &.{},
-            .agent_reply_scroll = agentState.reply_scroll,
-            .agent_reply_revision = agentState.reply_revision,
-        });
+        };
+        const visible_agent = if (agent_view) |pane| pane.state else null;
+        if (agent_view) |pane| {
+            const state = pane.state;
+            const reply = if (state.message.len == 0) state.result else null;
+            frame.agent_full_width = pane.return_mode == .graph;
+            frame.agent_question = state.question.items;
+            frame.agent_model = if (state.config) |config| config.agent.model else |_| "";
+            frame.agent_message = if (reply) |result| result.text else state.message;
+            frame.agent_reply_links = if (reply) |result| result.links else &.{};
+            frame.agent_reply_scroll = state.reply_scroll;
+            frame.agent_reply_revision = state.reply_revision;
+        }
+        try display.present(&writer.interface, ws, frame);
 
         const event_key: ?[]const u8 = while (true) {
             var key_bytes = if (reader.interface.bufferedLen() > 0 or try input.waitForInput(fd, 100))
@@ -339,7 +365,7 @@ pub fn main(init: std.process.Init) !void {
                 key_bytes = try input.agentEscape(&reader.interface, fd);
             }
             const size = try renderer.getScreenSize();
-            const agent_updated = agentState.poll(io, allocator);
+            const agent_updated = sessions.poll(io, allocator, visible_agent);
             if (key_bytes != null or !std.meta.eql(ws, size) or agent_updated) {
                 ws = size;
                 break key_bytes;
@@ -365,7 +391,8 @@ pub fn main(init: std.process.Init) !void {
             &nextId,
             &editMessage,
             &geometry,
-            &agentState,
+            &sessions,
+            &agent_view,
             io,
             ws,
         )) {
