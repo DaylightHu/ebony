@@ -180,6 +180,19 @@ pub const Sessions = struct {
         return state;
     }
 
+    pub fn isRunning(self: *const Sessions, node_id: u64) bool {
+        const state = self.by_node.get(node_id) orelse return false;
+        return state.pending != null;
+    }
+
+    pub fn hasRunning(self: *const Sessions) bool {
+        var states = self.by_node.valueIterator();
+        while (states.next()) |entry| {
+            if (entry.*.pending != null) return true;
+        }
+        return false;
+    }
+
     pub fn poll(self: *Sessions, io: std.Io, allocator: std.mem.Allocator, visible: ?*State) bool {
         var visible_updated = false;
         var states = self.by_node.valueIterator();

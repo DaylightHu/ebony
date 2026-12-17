@@ -1,5 +1,6 @@
 const std = @import("std");
-const ReplyLink = @import("agent.zig").Reply.Link;
+const agent = @import("agent.zig");
+const ReplyLink = agent.Reply.Link;
 const graph = @import("graph.zig");
 const graphics = @import("graphics.zig");
 const mode = @import("mode.zig");
@@ -177,6 +178,12 @@ pub const Frame = struct {
     agent_reply_links: []const ReplyLink = &.{},
     agent_reply_scroll: usize = 0,
     agent_reply_revision: u64 = 0,
+    agent_weave: ?struct { sessions: *const agent.Sessions, phase: i64 } = null,
+
+    fn weavePhase(self: Frame, node: *const Node) ?i64 {
+        const weave = self.agent_weave orelse return null;
+        return if (weave.sessions.isRunning(node.id)) weave.phase else null;
+    }
 };
 
 const Cursor = struct {
@@ -447,6 +454,86 @@ fn drawTitle(frame: TextFrame, node: *const Node, row: i64, bounds: Viewport, vi
     try frame.putText(row, start + @as(i64, @intCast(clipped.offset)), clipped.content);
 }
 
+pub const weave_steps = 12;
+const weave_wave = [weave_steps]usize{ 1, 0, 0, 0, 0, 1, 2, 2, 3, 3, 2, 1 };
+
+fn brailleDot(x: usize, y: usize) u21 {
+    const dots = [2][4]u21{ .{ 1, 2, 4, 64 }, .{ 8, 16, 32, 128 } };
+    return dots[x][y];
+}
+
+fn weaveCell(frame: TextFrame, bounds: Viewport, col: i64, row: i64, phase: i64) void {
+    const x = col - bounds.left;
+    const y = row - bounds.top;
+    const width = bounds.right - bounds.left;
+    const height = bounds.bottom - bounds.top;
+    const perimeter = 2 * (width + height);
+    const distance = if (y == 0) x else if (x == width) width + y else if (y == height) 2 * width + height - x else perimeter - y;
+    // Fit whole waves to the loop so the pattern also meets at the top-left corner.
+    const waves = @max(1, @divFloor(perimeter + 4, 8));
+    const step = @divFloor(distance * waves * weave_steps, perimeter) - phase;
+    const horizontal = y == 0 or y == height;
+    const vertical = x == 0 or x == width;
+    const wave_index: usize = @intCast(@mod(step, weave_steps));
+    // Let the original stroke show where the threads cross.
+    if (wave_index == 0 or wave_index == weave_steps / 2) return;
+
+    var dots: u21 = 0;
+    if (horizontal and vertical) {
+        const bend: usize = if (wave_index < weave_steps / 2) 1 else 2;
+        const side: usize = @intFromBool(x == width);
+        dots = brailleDot(0, bend) | brailleDot(1, bend);
+        if (y == 0) {
+            for (bend + 1..4) |dy| dots |= brailleDot(side, dy);
+        } else {
+            for (0..bend) |dy| dots |= brailleDot(side, dy);
+        }
+    } else if (horizontal) {
+        for (0..2) |dx| {
+            const offset: i64 = @intCast(dx);
+            const index: usize = @intCast(@mod(step + (if (y == 0) offset else -offset), weave_steps));
+            dots |= brailleDot(dx, weave_wave[index]);
+            dots |= brailleDot(dx, 3 - weave_wave[(index + 1) % weave_steps]);
+        }
+    } else {
+        for (0..4) |dy| {
+            const offset: i64 = @intCast(dy / 2);
+            const index: usize = @intCast(@mod(step + (if (x == width) offset else -offset), weave_steps));
+            const wave = weave_wave[index];
+            dots |= brailleDot(@intFromBool(wave >= 2), dy);
+            if (wave == 1 or wave == 2) dots |= brailleDot(@intFromBool(wave < 2), dy);
+        }
+    }
+
+    // The animation occupies the border cell itself, so labels and edges keep their space.
+    frame.row(row)[@intCast(col - 1)].glyph = 0x2800 + dots;
+}
+
+fn drawNodeBox(
+    viewport: Viewport,
+    frame: TextFrame,
+    bounds: Viewport,
+    node: *const Node,
+    border: Border,
+    is_preview: bool,
+    weave_phase: ?i64,
+) !void {
+    try drawBox(viewport, frame, bounds, node, border, is_preview);
+    const phase = weave_phase orelse return;
+    const visible = viewport.intersect(bounds) orelse return;
+
+    var col = visible.left;
+    while (col <= visible.right) : (col += 1) {
+        if (visible.top == bounds.top) weaveCell(frame, bounds, col, bounds.top, phase);
+        if (visible.bottom == bounds.bottom) weaveCell(frame, bounds, col, bounds.bottom, phase);
+    }
+    var row = @max(visible.top, bounds.top + 1);
+    while (row <= @min(visible.bottom, bounds.bottom - 1)) : (row += 1) {
+        if (visible.left == bounds.left) weaveCell(frame, bounds, bounds.left, row, phase);
+        if (visible.right == bounds.right) weaveCell(frame, bounds, bounds.right, row, phase);
+    }
+}
+
 fn drawBox(
     viewport: Viewport,
     frame: TextFrame,
@@ -508,11 +595,11 @@ fn drawTextFrame(target: TextFrame, ws: std.posix.winsize, frame: Frame, editor_
         const box = graph.getBoundingBox(node);
         const border = if (graph.inBoundingBox(box, frame.view.cursor)) heavyBorder else lightBorder;
         const center = frame.view.project(box.center, graphCols(ws, frame.current_mode), ws.row);
-        try drawBox(viewport, target, screenBox(center, box), node, border, false);
+        try drawNodeBox(viewport, target, screenBox(center, box), node, border, false, frame.weavePhase(node));
     }
     if (frame.moving_node) |node| {
         const center = frame.view.project(frame.view.cursor, ws.col, ws.row);
-        try drawBox(viewport, target, screenBox(center, graph.getBoundingBox(node)), node, heavyBorder, true);
+        try drawNodeBox(viewport, target, screenBox(center, graph.getBoundingBox(node)), node, heavyBorder, true, frame.weavePhase(node));
     }
 
     if (frame.current_mode != .graph) {

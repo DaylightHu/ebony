@@ -11,6 +11,11 @@ const Node = graph.Node;
 const Canvas = @import("canvas.zig").Canvas;
 const Mode = mode.Mode;
 
+fn agentWeavePhase(io: std.Io) i64 {
+    const ticks = @divFloor(std.Io.Clock.awake.now(io).nanoseconds, 100 * std.time.ns_per_ms);
+    return @intCast(@mod(ticks, renderer.weave_steps));
+}
+
 const AgentView = struct {
     node: *const Node,
     state: *agent.State,
@@ -350,6 +355,9 @@ pub fn main(init: std.process.Init) !void {
             .geometry_revision = geometry.value,
         };
         const visible_agent = if (agent_view) |pane| pane.state else null;
+        if (agent_view == null and sessions.hasRunning()) {
+            frame.agent_weave = .{ .sessions = &sessions, .phase = agentWeavePhase(io) };
+        }
         if (agent_view) |pane| {
             const state = pane.state;
             const reply = if (state.message.len == 0) state.result else null;
@@ -376,7 +384,8 @@ pub fn main(init: std.process.Init) !void {
             }
             const size = try renderer.getScreenSize();
             const agent_updated = sessions.poll(io, allocator, visible_agent);
-            if (key_bytes != null or !std.meta.eql(ws, size) or agent_updated) {
+            const weave_advanced = if (frame.agent_weave) |weave| weave.phase != agentWeavePhase(io) else false;
+            if (key_bytes != null or !std.meta.eql(ws, size) or agent_updated or weave_advanced) {
                 ws = size;
                 break key_bytes;
             }
