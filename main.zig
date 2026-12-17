@@ -12,7 +12,7 @@ const Canvas = @import("canvas.zig").Canvas;
 const Mode = mode.Mode;
 
 fn agentWeavePhase(io: std.Io) i64 {
-    const ticks = @divFloor(std.Io.Clock.awake.now(io).nanoseconds, 100 * std.time.ns_per_ms);
+    const ticks = @divFloor(std.Io.Clock.awake.now(io).nanoseconds, renderer.weave_frame_ms * std.time.ns_per_ms);
     return @intCast(@mod(ticks, renderer.weave_steps));
 }
 
@@ -374,8 +374,9 @@ pub fn main(init: std.process.Init) !void {
         }
         try display.present(&writer.interface, ws, frame);
 
+        const poll_ms: i32 = if (frame.agent_weave != null) renderer.weave_frame_ms else 100;
         const event_key: ?[]const u8 = while (true) {
-            var key_bytes = if (reader.interface.bufferedLen() > 0 or try input.waitForInput(fd, 100))
+            var key_bytes = if (reader.interface.bufferedLen() > 0 or try input.waitForInput(fd, poll_ms))
                 utf8Input.push(try reader.interface.takeByte())
             else
                 null;

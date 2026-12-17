@@ -217,6 +217,7 @@ const EdgeKey = struct {
 
 const edge_image_id = 0x45424f4e;
 const edge_placement_id = 1;
+const weave_image_base = 0x46000000;
 const GridSize = struct { rows: u16, cols: u16 };
 
 pub const RenderState = struct {
@@ -230,6 +231,8 @@ pub const RenderState = struct {
     editor_top: usize = 0,
     edge_key: ?EdgeKey = null,
     has_edge_image: bool = false,
+    weave_pixels: std.ArrayList(graphics.Pixel) = .empty,
+    weave_images: u32 = 0,
 
     pub fn init(allocator: std.mem.Allocator, kitty_edges: bool) RenderState {
         return .{ .allocator = allocator, .kitty_edges = kitty_edges };
@@ -238,6 +241,7 @@ pub const RenderState = struct {
     pub fn deinit(self: *RenderState) void {
         self.previous.deinit(self.allocator);
         self.next.deinit(self.allocator);
+        self.weave_pixels.deinit(self.allocator);
     }
 
     pub fn present(self: *RenderState, writer: *std.Io.Writer, ws: std.posix.winsize, frame: Frame) !void {
@@ -273,12 +277,13 @@ pub const RenderState = struct {
             }
         }
 
+        const weave_wrote = try self.drawWeaves(writer, next, ws, frame, edge_key);
         const text_wrote = try writeTextDiff(writer, self.previous.items, next, self.agent_reply_revision != frame.agent_reply_revision);
         if (cursor) |value| {
             if (reset or self.cursor == null or self.cursor.?.style != value.style) {
                 try writer.print("\x1b[{d} q", .{value.style});
             }
-            if (reset or text_wrote or edge_wrote or !std.meta.eql(self.cursor, cursor)) {
+            if (reset or text_wrote or edge_wrote or weave_wrote or !std.meta.eql(self.cursor, cursor)) {
                 try writePosition(writer, value.position);
             }
         }
@@ -289,6 +294,62 @@ pub const RenderState = struct {
         self.agent_reply_revision = frame.agent_reply_revision;
         self.edge_key = edge_key;
         self.has_edge_image = has_edge_image;
+    }
+
+    fn drawWeaves(self: *RenderState, writer: *std.Io.Writer, target: TextFrame, ws: std.posix.winsize, frame: Frame, edge_key: ?EdgeKey) !bool {
+        var images: u32 = 0;
+        if (frame.agent_weave != null and frame.current_mode != .agent and frame.agent_editor_mode == null) {
+            const viewport = getViewport(ws, frame.current_mode);
+            for (frame.nodes) |node| {
+                const phase = frame.weavePhase(node) orelse continue;
+                const center = nodeCenter(frame.view, graphCols(ws, frame.current_mode), ws.row, node, frame.moving_node);
+                const bounds = screenBox(center, graph.getBoundingBox(node));
+                const strip = WeaveStrip.init(viewport, bounds, phase, node.id) orelse continue;
+                if (edge_key) |key| {
+                    if (key.cell_width >= 2 and key.cell_height >= 4) {
+                        images += 1;
+                        self.weave_images = @max(self.weave_images, images);
+                        try self.drawWeaveImage(writer, strip, key, weave_image_base + images);
+                        continue;
+                    }
+                }
+                if (strip.row < viewport.bottom) drawWeaveText(target, strip);
+            }
+        }
+
+        const wrote = self.weave_images != 0;
+        for (images..self.weave_images) |slot| {
+            try writer.print("\x1b_Ga=d,d=I,i={d},q=2\x1b\\", .{weave_image_base + slot + 1});
+        }
+        self.weave_images = images;
+        return wrote;
+    }
+
+    fn drawWeaveImage(self: *RenderState, writer: *std.Io.Writer, strip: WeaveStrip, key: EdgeKey, image_id: u32) !void {
+        // One cell row contains the lower edge and the dots on both sides of it.
+        const width = @as(usize, @intCast(strip.last - strip.first + 1)) * key.cell_width;
+        const height = key.cell_height;
+        try self.weave_pixels.resize(self.allocator, width * height);
+        @memset(self.weave_pixels.items, .{ 0, 0, 0, 0 });
+        const image: graphics.Bitmap = .{ .pixels = self.weave_pixels.items, .width = width, .height = height };
+        const cell_width: f32 = @floatFromInt(key.cell_width);
+        const cell_height: f32 = @floatFromInt(height);
+        const radius = @max(0.65, @min(cell_width * 0.11, cell_height * 0.055));
+
+        var col = strip.first;
+        while (col <= strip.last) : (col += 1) {
+            for ([_]f32{ 0.22, 0.69 }) |offset| {
+                const x = @as(f32, @floatFromInt(col - strip.first)) + offset;
+                for (strip.sample(col, offset), 0..) |dot, strand| {
+                    const stagger: f32 = if (strand == 0) 0 else 0.11;
+                    const y = @as(f32, @floatFromInt(height / 2)) + dot.y * cell_height;
+                    plotWeaveDot(image, (x + stagger) * cell_width, y, radius, dot.opacity);
+                }
+            }
+        }
+
+        try writePosition(writer, .{ .x = strip.first, .y = strip.row });
+        try image.draw(writer, self.allocator, image_id, 1);
     }
 };
 
@@ -454,83 +515,90 @@ fn drawTitle(frame: TextFrame, node: *const Node, row: i64, bounds: Viewport, vi
     try frame.putText(row, start + @as(i64, @intCast(clipped.offset)), clipped.content);
 }
 
-pub const weave_steps = 12;
-const weave_wave = [weave_steps]usize{ 1, 0, 0, 0, 0, 1, 2, 2, 3, 3, 2, 1 };
+pub const weave_frame_ms = 50;
+pub const weave_steps = 240;
 
-fn brailleDot(x: usize, y: usize) u21 {
-    const dots = [2][4]u21{ .{ 1, 2, 4, 64 }, .{ 8, 16, 32, 128 } };
-    return dots[x][y];
-}
+const WeaveDot = struct { y: f32, opacity: f32 };
 
-fn weaveCell(frame: TextFrame, bounds: Viewport, col: i64, row: i64, phase: i64) void {
-    const x = col - bounds.left;
-    const y = row - bounds.top;
-    const width = bounds.right - bounds.left;
-    const height = bounds.bottom - bounds.top;
-    const perimeter = 2 * (width + height);
-    const distance = if (y == 0) x else if (x == width) width + y else if (y == height) 2 * width + height - x else perimeter - y;
-    // Fit whole waves to the loop so the pattern also meets at the top-left corner.
-    const waves = @max(1, @divFloor(perimeter + 4, 8));
-    const step = @divFloor(distance * waves * weave_steps, perimeter) - phase;
-    const horizontal = y == 0 or y == height;
-    const vertical = x == 0 or x == width;
-    const wave_index: usize = @intCast(@mod(step, weave_steps));
-    // Let the original stroke show where the threads cross.
-    if (wave_index == 0 or wave_index == weave_steps / 2) return;
+const WeaveStrip = struct {
+    row: i64,
+    first: i64,
+    last: i64,
+    origin: i64,
+    width: f32,
+    time: f32,
+    offset: f32,
 
-    var dots: u21 = 0;
-    if (horizontal and vertical) {
-        const bend: usize = if (wave_index < weave_steps / 2) 1 else 2;
-        const side: usize = @intFromBool(x == width);
-        dots = brailleDot(0, bend) | brailleDot(1, bend);
-        if (y == 0) {
-            for (bend + 1..4) |dy| dots |= brailleDot(side, dy);
-        } else {
-            for (0..bend) |dy| dots |= brailleDot(side, dy);
-        }
-    } else if (horizontal) {
-        for (0..2) |dx| {
-            const offset: i64 = @intCast(dx);
-            const index: usize = @intCast(@mod(step + (if (y == 0) offset else -offset), weave_steps));
-            dots |= brailleDot(dx, weave_wave[index]);
-            dots |= brailleDot(dx, 3 - weave_wave[(index + 1) % weave_steps]);
-        }
-    } else {
-        for (0..4) |dy| {
-            const offset: i64 = @intCast(dy / 2);
-            const index: usize = @intCast(@mod(step + (if (x == width) offset else -offset), weave_steps));
-            const wave = weave_wave[index];
-            dots |= brailleDot(@intFromBool(wave >= 2), dy);
-            if (wave == 1 or wave == 2) dots |= brailleDot(@intFromBool(wave < 2), dy);
-        }
+    fn init(viewport: Viewport, bounds: Viewport, phase: i64, node_id: u64) ?WeaveStrip {
+        const origin = bounds.left + 1;
+        const end = bounds.right - 1;
+        const first = @max(viewport.left, origin);
+        const last = @min(viewport.right, end);
+        if (bounds.bottom < viewport.top or bounds.bottom > viewport.bottom or first > last) return null;
+
+        return .{
+            .row = bounds.bottom,
+            .first = first,
+            .last = last,
+            .origin = origin,
+            .width = @floatFromInt(end - origin + 1),
+            .time = @as(f32, @floatFromInt(phase)) / weave_steps,
+            .offset = @as(f32, @floatFromInt(node_id % 31)) / 31,
+        };
     }
 
-    // The animation occupies the border cell itself, so labels and edges keep their space.
-    frame.row(row)[@intCast(col - 1)].glyph = 0x2800 + dots;
+    fn sample(strip: WeaveStrip, column: i64, offset: f32) [2]WeaveDot {
+        const x = @as(f32, @floatFromInt(column - strip.origin)) + offset;
+        const taper = @min(1, @min(x, strip.width - x) / 1.6);
+        // Opposite travelling waves with different wavelengths. Seven and eleven
+        // full cycles make the twelve-second loop continuous at the wrap.
+        const right = @sin(std.math.tau * (x / 8.5 - 7 * strip.time + strip.offset));
+        const left = @sin(std.math.tau * (x / 3.8 + 11 * strip.time - strip.offset));
+        const center = 0.12 + 0.14 * right + 0.11 * left;
+        const twist = 0.095 * (right - left);
+        const interference = right * left;
+        return .{
+            .{ .y = center + twist, .opacity = taper * std.math.clamp(0.54 + 0.30 * right + 0.38 * interference, 0.10, 0.92) },
+            .{ .y = center - twist + 0.04, .opacity = taper * std.math.clamp(0.44 - 0.22 * right - 0.34 * interference, 0.10, 0.83) },
+        };
+    }
+};
+
+fn plotWeaveDot(image: graphics.Bitmap, x: f32, y: f32, radius: f32, opacity: f32) void {
+    const reach = radius + 0.5;
+    const left: usize = @intFromFloat(@max(0, @floor(x - reach)));
+    const top: usize = @intFromFloat(@max(0, @floor(y - reach)));
+    const right = @min(image.width, @as(usize, @intFromFloat(@ceil(x + reach))));
+    const bottom = @min(image.height, @as(usize, @intFromFloat(@ceil(y + reach))));
+    for (top..bottom) |row| {
+        for (left..right) |col| {
+            const dx = @as(f32, @floatFromInt(col)) - x;
+            const dy = @as(f32, @floatFromInt(row)) - y;
+            const coverage = std.math.clamp(reach - @sqrt(dx * dx + dy * dy), 0, 1);
+            const alpha: u8 = @intFromFloat(255 * opacity * coverage);
+            const pixel = &image.pixels[row * image.width + col];
+            if (alpha > pixel[3]) pixel.* = .{ 0xb8, 0xc5, 0xd8, alpha };
+        }
+    }
 }
 
-fn drawNodeBox(
-    viewport: Viewport,
-    frame: TextFrame,
-    bounds: Viewport,
-    node: *const Node,
-    border: Border,
-    is_preview: bool,
-    weave_phase: ?i64,
-) !void {
-    try drawBox(viewport, frame, bounds, node, border, is_preview);
-    const phase = weave_phase orelse return;
-    const visible = viewport.intersect(bounds) orelse return;
-
-    var col = visible.left;
-    while (col <= visible.right) : (col += 1) {
-        if (visible.top == bounds.top) weaveCell(frame, bounds, col, bounds.top, phase);
-        if (visible.bottom == bounds.bottom) weaveCell(frame, bounds, col, bounds.bottom, phase);
-    }
-    var row = @max(visible.top, bounds.top + 1);
-    while (row <= @min(visible.bottom, bounds.bottom - 1)) : (row += 1) {
-        if (visible.left == bounds.left) weaveCell(frame, bounds, bounds.left, row, phase);
-        if (visible.right == bounds.right) weaveCell(frame, bounds, bounds.right, row, phase);
+fn drawWeaveText(frame: TextFrame, strip: WeaveStrip) void {
+    // Text terminals can put the dots in blank cells just beneath the edge.
+    const cells = frame.row(strip.row + 1);
+    const dot_bits = [2][4]u21{ .{ 1, 2, 4, 64 }, .{ 8, 16, 32, 128 } };
+    var col = strip.first;
+    while (col <= strip.last) : (col += 1) {
+        const cell = &cells[@intCast(col - 1)];
+        if (!std.meta.eql(cell.*, Cell{})) continue;
+        var dots: u21 = 0;
+        for ([_]f32{ 0.22, 0.69 }, 0..) |offset, x| {
+            for (strip.sample(col, offset)) |dot| {
+                if (dot.opacity < 0.30) continue;
+                const y: usize = @intFromFloat(std.math.clamp(@round((dot.y + 0.04) * 6), 0, 3));
+                dots |= dot_bits[x][y];
+            }
+        }
+        if (dots != 0) cell.glyph = 0x2800 | dots;
     }
 }
 
@@ -595,11 +663,11 @@ fn drawTextFrame(target: TextFrame, ws: std.posix.winsize, frame: Frame, editor_
         const box = graph.getBoundingBox(node);
         const border = if (graph.inBoundingBox(box, frame.view.cursor)) heavyBorder else lightBorder;
         const center = frame.view.project(box.center, graphCols(ws, frame.current_mode), ws.row);
-        try drawNodeBox(viewport, target, screenBox(center, box), node, border, false, frame.weavePhase(node));
+        try drawBox(viewport, target, screenBox(center, box), node, border, false);
     }
     if (frame.moving_node) |node| {
         const center = frame.view.project(frame.view.cursor, ws.col, ws.row);
-        try drawNodeBox(viewport, target, screenBox(center, graph.getBoundingBox(node)), node, heavyBorder, true, frame.weavePhase(node));
+        try drawBox(viewport, target, screenBox(center, graph.getBoundingBox(node)), node, heavyBorder, true);
     }
 
     if (frame.current_mode != .graph) {
