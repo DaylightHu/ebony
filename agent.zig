@@ -185,20 +185,13 @@ pub const Sessions = struct {
         return state.pending != null;
     }
 
-    pub fn hasRunning(self: *const Sessions) bool {
-        var states = self.by_node.valueIterator();
-        while (states.next()) |entry| {
-            if (entry.*.pending != null) return true;
-        }
-        return false;
-    }
-
     pub fn poll(self: *Sessions, io: std.Io, allocator: std.mem.Allocator, visible: ?*State) bool {
         var visible_updated = false;
         var states = self.by_node.valueIterator();
         while (states.next()) |entry| {
             const state = entry.*;
-            if (state.poll(io, allocator) and state == visible) visible_updated = true;
+            // The graph shows the running status of all sessions.
+            if (state.poll(io, allocator) and (visible == null or state == visible)) visible_updated = true;
         }
         return visible_updated;
     }
