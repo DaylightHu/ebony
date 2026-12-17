@@ -178,12 +178,7 @@ pub const Frame = struct {
     agent_reply_links: []const ReplyLink = &.{},
     agent_reply_scroll: usize = 0,
     agent_reply_revision: u64 = 0,
-    agent_weave: ?struct { sessions: *const agent.Sessions, phase: i64 } = null,
-
-    fn weavePhase(self: Frame, node: *const Node) ?i64 {
-        const weave = self.agent_weave orelse return null;
-        return if (weave.sessions.isRunning(node.id)) weave.phase else null;
-    }
+    agent_sessions: ?*const agent.Sessions = null,
 };
 
 const Cursor = struct {
@@ -218,6 +213,8 @@ const EdgeKey = struct {
 const edge_image_id = 0x45424f4e;
 const edge_placement_id = 1;
 const GridSize = struct { rows: u16, cols: u16 };
+const robot_badge_width = 6;
+const RobotBadge = packed struct { seam: u16, row: u16 };
 
 pub const RenderState = struct {
     allocator: std.mem.Allocator,
@@ -230,6 +227,8 @@ pub const RenderState = struct {
     editor_top: usize = 0,
     edge_key: ?EdgeKey = null,
     has_edge_image: bool = false,
+    robot_badges: std.ArrayList(RobotBadge) = .empty,
+    previous_badges: std.ArrayList(RobotBadge) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, kitty_edges: bool) RenderState {
         return .{ .allocator = allocator, .kitty_edges = kitty_edges };
@@ -238,6 +237,8 @@ pub const RenderState = struct {
     pub fn deinit(self: *RenderState) void {
         self.previous.deinit(self.allocator);
         self.next.deinit(self.allocator);
+        self.robot_badges.deinit(self.allocator);
+        self.previous_badges.deinit(self.allocator);
     }
 
     pub fn present(self: *RenderState, writer: *std.Io.Writer, ws: std.posix.winsize, frame: Frame) !void {
@@ -249,6 +250,10 @@ pub const RenderState = struct {
         const next: TextFrame = .{ .cells = self.next.items, .cols = ws.col, .reply_links = frame.agent_reply_links };
         if (frame.current_mode == .graph) self.editor_top = 0;
         const cursor: ?Cursor = if (count != 0) try drawTextFrame(next, ws, frame, &self.editor_top) else null;
+        const edge_key: ?EdgeKey = if (self.kitty_edges and frame.current_mode != .agent and frame.agent_editor_mode == null) EdgeKey.fromFrame(ws, frame) else null;
+        const pixel_badges = if (edge_key) |key| key.cell_width != 0 and key.cell_height != 0 else false;
+        self.robot_badges.clearRetainingCapacity();
+        try self.drawRobotBadges(next, ws, frame, pixel_badges);
 
         // If a write fails partway through, the next presentation rebuilds the screen.
         errdefer self.size = null;
@@ -259,12 +264,11 @@ pub const RenderState = struct {
             try clearScreen(writer);
         }
 
-        const edge_key: ?EdgeKey = if (self.kitty_edges and frame.current_mode != .agent and frame.agent_editor_mode == null) EdgeKey.fromFrame(ws, frame) else null;
         var has_edge_image = self.has_edge_image;
         var edge_wrote = false;
-        if (reset or !std.meta.eql(self.edge_key, edge_key)) {
+        if (reset or !std.meta.eql(self.edge_key, edge_key) or !std.mem.eql(RobotBadge, self.previous_badges.items, self.robot_badges.items)) {
             has_edge_image = if (edge_key != null)
-                try drawEdges(ws, writer, frame.nodes, frame.current_mode, frame.moving_node, frame.view, self.allocator)
+                try drawEdges(ws, writer, frame, self.robot_badges.items, self.allocator)
             else
                 false;
             edge_wrote = has_edge_image or self.has_edge_image;
@@ -284,11 +288,47 @@ pub const RenderState = struct {
         }
         try writer.flush();
         std.mem.swap(std.ArrayList(Cell), &self.previous, &self.next);
+        std.mem.swap(std.ArrayList(RobotBadge), &self.previous_badges, &self.robot_badges);
         self.size = size;
         self.cursor = cursor;
         self.agent_reply_revision = frame.agent_reply_revision;
         self.edge_key = edge_key;
         self.has_edge_image = has_edge_image;
+    }
+
+    fn drawRobotBadges(self: *RenderState, target: TextFrame, ws: std.posix.winsize, frame: Frame, use_pixels: bool) !void {
+        const sessions = frame.agent_sessions orelse return;
+        const viewport = getViewport(ws, frame.current_mode);
+        for (frame.nodes) |node| {
+            if (!sessions.isRunning(node.id)) continue;
+            const moving = node == frame.moving_node;
+            const box = graph.getBoundingBox(node);
+            const center = nodeCenter(frame.view, graphCols(ws, frame.current_mode), ws.row, node, frame.moving_node);
+            const bounds = screenBox(center, box);
+            const area: Viewport = .{
+                .left = bounds.right, .right = bounds.right + robot_badge_width,
+                .top = bounds.top, .bottom = bounds.bottom,
+            };
+            if (!robotBadgeFits(target, viewport, area)) continue;
+
+            const heavy = moving or graph.inBoundingBox(box, frame.view.cursor);
+            var border = if (heavy) heavyBorder else lightBorder;
+            const seam: usize = @intCast(area.left - 1);
+            if (target.row(area.top)[seam].glyph != border.top_right or
+                target.row(area.bottom)[seam].glyph != border.bottom_right) continue;
+            border.top_left = if (heavy) '┳' else '┬';
+            border.bottom_left = if (heavy) '┻' else '┴';
+            const color: Foreground = if (moving) .red else .default;
+            drawHorizontal(target, area.top, area, area, border, true, color);
+            drawHorizontal(target, area.bottom, area, area, border, false, color);
+            target.putGlyph(center.y, area.right, border.vertical, 1, color);
+
+            if (use_pixels) {
+                try self.robot_badges.append(self.allocator, .{ .seam = @intCast(area.left), .row = @intCast(center.y) });
+            } else {
+                try target.putText(center.y, area.left + 1, robot_text);
+            }
+        }
     }
 };
 
@@ -381,16 +421,20 @@ fn clipLine(from: ScreenPosition, to: ScreenPosition, width: i64, height: i64) ?
     return .{ .from = linePoint(from, delta, enter), .to = linePoint(from, delta, leave) };
 }
 
+fn graphBitmap(allocator: std.mem.Allocator, width: usize, height: usize) !graphics.Bitmap {
+    const pixels = try allocator.alloc(graphics.Pixel, width * height);
+    @memset(pixels, .{ 0, 0, 0, 0 });
+    return .{ .pixels = pixels, .width = width, .height = height };
+}
+
 fn drawEdges(
     ws: std.posix.winsize,
     writer: *std.Io.Writer,
-    nodes: []const *Node,
-    currentMode: Mode,
-    movingNode: ?*const Node,
-    canvas: Canvas,
+    frame: Frame,
+    robot_badges: []const RobotBadge,
     allocator: std.mem.Allocator,
 ) !bool {
-    const cols = graphCols(ws, currentMode);
+    const cols = graphCols(ws, frame.current_mode);
     if (cols == 0 or ws.row == 0) return false;
     const cellWidth: i32 = ws.xpixel / ws.col;
     const cellHeight: i32 = ws.ypixel / ws.row;
@@ -398,27 +442,23 @@ fn drawEdges(
 
     const width: usize = @intCast(@as(i32, cols) * cellWidth);
     const height: usize = @intCast(@as(i32, ws.row) * cellHeight);
-    var bitmap: ?graphics.Bitmap = null;
+    var bitmap: ?graphics.Bitmap = if (robot_badges.len == 0) null else try graphBitmap(allocator, width, height);
     defer if (bitmap) |image| allocator.free(image.pixels);
 
-    for (nodes) |node| {
+    for (frame.nodes) |node| {
         const edge = graph.getEdge(node) orelse continue;
-        const from = pixelPosition(nodeCenter(canvas, cols, ws.row, edge.parent, movingNode), cellWidth, cellHeight);
-        const to = pixelPosition(nodeCenter(canvas, cols, ws.row, edge.child, movingNode), cellWidth, cellHeight);
+        const from = pixelPosition(nodeCenter(frame.view, cols, ws.row, edge.parent, frame.moving_node), cellWidth, cellHeight);
+        const to = pixelPosition(nodeCenter(frame.view, cols, ws.row, edge.child, frame.moving_node), cellWidth, cellHeight);
         const line = clipLine(from, to, @intCast(width), @intCast(height)) orelse continue;
 
-        if (bitmap == null) {
-            const pixels = try allocator.alloc(graphics.Pixel, width * height);
-            @memset(pixels, .{ 0, 0, 0, 0 });
-            bitmap = .{ .pixels = pixels, .width = width, .height = height };
-        }
+        if (bitmap == null) bitmap = try graphBitmap(allocator, width, height);
         bitmap.?.drawLine(line.from, line.to);
     }
 
     const image = bitmap orelse return false;
-    const viewport = getViewport(ws, currentMode);
-    for (nodes) |node| {
-        const bounds = screenBox(nodeCenter(canvas, cols, ws.row, node, movingNode), graph.getBoundingBox(node));
+    const viewport = getViewport(ws, frame.current_mode);
+    for (frame.nodes) |node| {
+        const bounds = screenBox(nodeCenter(frame.view, cols, ws.row, node, frame.moving_node), graph.getBoundingBox(node));
         _ = viewport.intersect(bounds) orelse continue;
         const topLeft = pixelPosition(.{ .x = bounds.left, .y = bounds.top }, cellWidth, cellHeight);
         const bottomRight = pixelPosition(.{ .x = bounds.right, .y = bounds.bottom }, cellWidth, cellHeight);
@@ -429,6 +469,8 @@ fn drawEdges(
         if (left + 1 >= right or top + 1 >= bottom) continue;
         image.clearBox(.{ .x = @intCast(left), .y = @intCast(top) }, .{ .x = @intCast(right), .y = @intCast(bottom) });
     }
+
+    for (robot_badges) |badge| drawRobot(image, badge, cellWidth, cellHeight);
 
     try writer.writeAll("\x1b[1;1H");
     try image.draw(writer, allocator, edge_image_id, edge_placement_id);
@@ -454,83 +496,84 @@ fn drawTitle(frame: TextFrame, node: *const Node, row: i64, bounds: Viewport, vi
     try frame.putText(row, start + @as(i64, @intCast(clipped.offset)), clipped.content);
 }
 
-pub const weave_steps = 12;
-const weave_wave = [weave_steps]usize{ 1, 0, 0, 0, 0, 1, 2, 2, 3, 3, 2, 1 };
+const robot_sprite = [_][]const u8{
+    "..............###..............",
+    ".............#...#.............",
+    "..............###..............",
+    "...............#...............",
+    "...............#...............",
+    "...............#...............",
+    ".........#############.........",
+    ".......#...............#.......",
+    "......#.................#......",
+    ".....#...................#.....",
+    ".....#...####.....####...#.....",
+    "..####...#..#.....#..#...####..",
+    ".#...#...#.##.....#.##...#...#.",
+    ".#...#...#..#.....#..#...#...#.",
+    ".#...#...####.....####...#...#.",
+    ".#...#...................#...#.",
+    ".#...#...................#...#.",
+    "..####....###########....####..",
+    ".....#...#..#..#..#..#...#.....",
+    ".....#...#..#..#..#..#...#.....",
+    ".....#....###########....#.....",
+    "......#.................#......",
+    "........###############........",
+};
+const robot_text = "⠰⣪⣉⣕⠆";
 
-fn brailleDot(x: usize, y: usize) u21 {
-    const dots = [2][4]u21{ .{ 1, 2, 4, 64 }, .{ 8, 16, 32, 128 } };
-    return dots[x][y];
-}
-
-fn weaveCell(frame: TextFrame, bounds: Viewport, col: i64, row: i64, phase: i64) void {
-    const x = col - bounds.left;
-    const y = row - bounds.top;
-    const width = bounds.right - bounds.left;
-    const height = bounds.bottom - bounds.top;
-    const perimeter = 2 * (width + height);
-    const distance = if (y == 0) x else if (x == width) width + y else if (y == height) 2 * width + height - x else perimeter - y;
-    // Fit whole waves to the loop so the pattern also meets at the top-left corner.
-    const waves = @max(1, @divFloor(perimeter + 4, 8));
-    const step = @divFloor(distance * waves * weave_steps, perimeter) - phase;
-    const horizontal = y == 0 or y == height;
-    const vertical = x == 0 or x == width;
-    const wave_index: usize = @intCast(@mod(step, weave_steps));
-    // Let the original stroke show where the threads cross.
-    if (wave_index == 0 or wave_index == weave_steps / 2) return;
-
-    var dots: u21 = 0;
-    if (horizontal and vertical) {
-        const bend: usize = if (wave_index < weave_steps / 2) 1 else 2;
-        const side: usize = @intFromBool(x == width);
-        dots = brailleDot(0, bend) | brailleDot(1, bend);
-        if (y == 0) {
-            for (bend + 1..4) |dy| dots |= brailleDot(side, dy);
-        } else {
-            for (0..bend) |dy| dots |= brailleDot(side, dy);
-        }
-    } else if (horizontal) {
-        for (0..2) |dx| {
-            const offset: i64 = @intCast(dx);
-            const index: usize = @intCast(@mod(step + (if (y == 0) offset else -offset), weave_steps));
-            dots |= brailleDot(dx, weave_wave[index]);
-            dots |= brailleDot(dx, 3 - weave_wave[(index + 1) % weave_steps]);
-        }
-    } else {
-        for (0..4) |dy| {
-            const offset: i64 = @intCast(dy / 2);
-            const index: usize = @intCast(@mod(step + (if (x == width) offset else -offset), weave_steps));
-            const wave = weave_wave[index];
-            dots |= brailleDot(@intFromBool(wave >= 2), dy);
-            if (wave == 1 or wave == 2) dots |= brailleDot(@intFromBool(wave < 2), dy);
+fn robotBadgeFits(frame: TextFrame, viewport: Viewport, area: Viewport) bool {
+    if (area.left < viewport.left or area.right > viewport.right or
+        area.top < viewport.top or area.bottom > viewport.bottom) return false;
+    const first: usize = @intCast(area.left);
+    const end: usize = @intCast(area.right);
+    var row = area.top;
+    while (row <= area.bottom) : (row += 1) {
+        for (frame.row(row)[first..end]) |cell| {
+            if (!std.meta.eql(cell, Cell{})) return false;
         }
     }
-
-    // The animation occupies the border cell itself, so labels and edges keep their space.
-    frame.row(row)[@intCast(col - 1)].glyph = 0x2800 + dots;
+    return true;
 }
 
-fn drawNodeBox(
-    viewport: Viewport,
-    frame: TextFrame,
-    bounds: Viewport,
-    node: *const Node,
-    border: Border,
-    is_preview: bool,
-    weave_phase: ?i64,
-) !void {
-    try drawBox(viewport, frame, bounds, node, border, is_preview);
-    const phase = weave_phase orelse return;
-    const visible = viewport.intersect(bounds) orelse return;
+fn drawRobot(image: graphics.Bitmap, badge: RobotBadge, cell_width: i32, cell_height: i32) void {
+    const seam = pixelPosition(.{ .x = badge.seam, .y = badge.row }, cell_width, cell_height);
+    const left: i32 = @intCast(seam.x);
+    const right = left + robot_badge_width * cell_width;
+    const center_y: i32 = @intCast(seam.y);
+    const top = center_y - cell_height;
+    const bottom = center_y + cell_height;
+    image.clearBox(.{ .x = left, .y = top }, .{ .x = right, .y = bottom });
 
-    var col = visible.left;
-    while (col <= visible.right) : (col += 1) {
-        if (visible.top == bounds.top) weaveCell(frame, bounds, col, bounds.top, phase);
-        if (visible.bottom == bounds.bottom) weaveCell(frame, bounds, col, bounds.bottom, phase);
-    }
-    var row = @max(visible.top, bounds.top + 1);
-    while (row <= @min(visible.bottom, bounds.bottom - 1)) : (row += 1) {
-        if (visible.left == bounds.left) weaveCell(frame, bounds, bounds.left, row, phase);
-        if (visible.right == bounds.right) weaveCell(frame, bounds, bounds.right, row, phase);
+    const width: f32 = robot_sprite[0].len;
+    const height: f32 = robot_sprite.len;
+    const scale = 0.91 * @min(@as(f32, @floatFromInt(right - left)) / width, @as(f32, @floatFromInt(bottom - top)) / height);
+    const x_origin = (@as(f32, @floatFromInt(left + right)) - (width - 1) * scale) / 2;
+    const y_origin = @as(f32, @floatFromInt(center_y)) - (height - 1) * scale / 2;
+    const radius = @max(0.55, 0.34 * scale);
+    for (robot_sprite, 0..) |row, dy| {
+        const y = y_origin + @as(f32, @floatFromInt(dy)) * scale;
+        for (row, 0..) |dot, dx| {
+            if (dot == '.') continue;
+            const x = x_origin + @as(f32, @floatFromInt(dx)) * scale;
+            const reach = radius + 0.5;
+            const first_x: i32 = @intFromFloat(@floor(x - reach));
+            const first_y: i32 = @intFromFloat(@floor(y - reach));
+            const last_x: i32 = @intFromFloat(@ceil(x + reach));
+            const last_y: i32 = @intFromFloat(@ceil(y + reach));
+            var py = @max(top + 1, first_y);
+            while (py < @min(bottom, last_y)) : (py += 1) {
+                var px = @max(left + 1, first_x);
+                while (px < @min(right, last_x)) : (px += 1) {
+                    const offset_x = @as(f32, @floatFromInt(px)) - x;
+                    const offset_y = @as(f32, @floatFromInt(py)) - y;
+                    const alpha: u8 = @intFromFloat(255 * std.math.clamp(reach - @sqrt(offset_x * offset_x + offset_y * offset_y), 0, 1));
+                    const pixel = &image.pixels[@as(usize, @intCast(py)) * image.width + @as(usize, @intCast(px))];
+                    if (alpha > pixel[3]) pixel.* = .{ 0xc5, 0xd0, 0xdf, alpha };
+                }
+            }
+        }
     }
 }
 
@@ -595,11 +638,11 @@ fn drawTextFrame(target: TextFrame, ws: std.posix.winsize, frame: Frame, editor_
         const box = graph.getBoundingBox(node);
         const border = if (graph.inBoundingBox(box, frame.view.cursor)) heavyBorder else lightBorder;
         const center = frame.view.project(box.center, graphCols(ws, frame.current_mode), ws.row);
-        try drawNodeBox(viewport, target, screenBox(center, box), node, border, false, frame.weavePhase(node));
+        try drawBox(viewport, target, screenBox(center, box), node, border, false);
     }
     if (frame.moving_node) |node| {
         const center = frame.view.project(frame.view.cursor, ws.col, ws.row);
-        try drawNodeBox(viewport, target, screenBox(center, graph.getBoundingBox(node)), node, heavyBorder, true, frame.weavePhase(node));
+        try drawBox(viewport, target, screenBox(center, graph.getBoundingBox(node)), node, heavyBorder, true);
     }
 
     if (frame.current_mode != .graph) {
