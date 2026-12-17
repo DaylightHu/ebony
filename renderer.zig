@@ -214,7 +214,7 @@ const edge_image_id = 0x45424f4e;
 const edge_placement_id = 1;
 const GridSize = struct { rows: u16, cols: u16 };
 const robot_badge_width = 6;
-const RobotBadge = packed struct { seam: u16, row: u16 };
+const RobotBadge = packed struct { seam: u16, row: u16, width: u16 };
 
 pub const RenderState = struct {
     allocator: std.mem.Allocator,
@@ -299,34 +299,70 @@ pub const RenderState = struct {
     fn drawRobotBadges(self: *RenderState, target: TextFrame, ws: std.posix.winsize, frame: Frame, use_pixels: bool) !void {
         const sessions = frame.agent_sessions orelse return;
         const viewport = getViewport(ws, frame.current_mode);
+        const cols = graphCols(ws, frame.current_mode);
+        const preview = if (frame.moving_node) |moving_node|
+            screenBox(frame.view.project(frame.view.cursor, cols, ws.row), graph.getBoundingBox(moving_node))
+        else
+            null;
         for (frame.nodes) |node| {
             if (!sessions.isRunning(node.id)) continue;
             const moving = node == frame.moving_node;
             const box = graph.getBoundingBox(node);
-            const center = nodeCenter(frame.view, graphCols(ws, frame.current_mode), ws.row, node, frame.moving_node);
+            const center = nodeCenter(frame.view, cols, ws.row, node, frame.moving_node);
             const bounds = screenBox(center, box);
-            const area: Viewport = .{
+            const outside: Viewport = .{
                 .left = bounds.right, .right = bounds.right + robot_badge_width,
                 .top = bounds.top, .bottom = bounds.bottom,
             };
-            if (!robotBadgeFits(target, viewport, area)) continue;
-
             const heavy = moving or graph.inBoundingBox(box, frame.view.cursor);
             var border = if (heavy) heavyBorder else lightBorder;
-            const seam: usize = @intCast(area.left - 1);
-            if (target.row(area.top)[seam].glyph != border.top_right or
-                target.row(area.bottom)[seam].glyph != border.bottom_right) continue;
-            border.top_left = if (heavy) '┳' else '┬';
-            border.bottom_left = if (heavy) '┻' else '┴';
             const color: Foreground = if (moving) .red else .default;
+            const inside = !robotBadgeFits(target, viewport, outside);
+            const area = if (inside) blk: {
+                var visible = viewport.intersect(bounds) orelse continue;
+                if (preview) |cover| {
+                    if (!moving and visible.intersect(cover) != null) {
+                        if (cover.right < visible.right) {
+                            visible.left = cover.right + 1;
+                        } else {
+                            visible.right = cover.left - 1;
+                        }
+                        if (visible.left > visible.right) continue;
+                    }
+                }
+                if (visible.right - visible.left < 2 or visible.top != bounds.top or visible.bottom != bounds.bottom) {
+                    const row = std.math.clamp(center.y, visible.top, visible.bottom);
+                    const col = @max(visible.left, visible.right - 1);
+                    target.putGlyph(row, col, robot_mark, 1, color);
+                    continue;
+                }
+                const left = @max(visible.left, visible.right - robot_badge_width);
+                // Clearing the title through TextFrame also clears any wide glyph across the divider.
+                target.clear(center.y, left, visible.right);
+                target.putGlyph(center.y, left, border.vertical, 1, color);
+                break :blk Viewport{ .left = left, .right = visible.right, .top = visible.top, .bottom = visible.bottom };
+            } else blk: {
+                const seam: usize = @intCast(outside.left - 1);
+                if (target.row(outside.top)[seam].glyph != border.top_right or
+                    target.row(outside.bottom)[seam].glyph != border.bottom_right) continue;
+                break :blk outside;
+            };
+
+            if (area.left != bounds.left) {
+                border.top_left = if (heavy) '┳' else '┬';
+                border.bottom_left = if (heavy) '┻' else '┴';
+            }
             drawHorizontal(target, area.top, area, area, border, true, color);
             drawHorizontal(target, area.bottom, area, area, border, false, color);
             target.putGlyph(center.y, area.right, border.vertical, 1, color);
 
+            const width: u16 = @intCast(area.right - area.left);
             if (use_pixels) {
-                try self.robot_badges.append(self.allocator, .{ .seam = @intCast(area.left), .row = @intCast(center.y) });
-            } else {
+                try self.robot_badges.append(self.allocator, .{ .seam = @intCast(area.left), .row = @intCast(center.y), .width = width });
+            } else if (width == robot_badge_width) {
                 try target.putText(center.y, area.left + 1, robot_text);
+            } else {
+                target.putGlyph(center.y, area.left + width / 2, robot_mark, 1, color);
             }
         }
     }
@@ -522,6 +558,7 @@ const robot_sprite = [_][]const u8{
     "........###############........",
 };
 const robot_text = "⠰⣪⣉⣕⠆";
+const robot_mark = '⠿';
 
 fn robotBadgeFits(frame: TextFrame, viewport: Viewport, area: Viewport) bool {
     if (area.left < viewport.left or area.right > viewport.right or
@@ -540,7 +577,7 @@ fn robotBadgeFits(frame: TextFrame, viewport: Viewport, area: Viewport) bool {
 fn drawRobot(image: graphics.Bitmap, badge: RobotBadge, cell_width: i32, cell_height: i32) void {
     const seam = pixelPosition(.{ .x = badge.seam, .y = badge.row }, cell_width, cell_height);
     const left: i32 = @intCast(seam.x);
-    const right = left + robot_badge_width * cell_width;
+    const right = left + @as(i32, badge.width) * cell_width;
     const center_y: i32 = @intCast(seam.y);
     const top = center_y - cell_height;
     const bottom = center_y + cell_height;
