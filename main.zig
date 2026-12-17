@@ -35,6 +35,18 @@ fn processKeyPress(
     ws: std.posix.winsize,
     ) !bool {
     const key = keyBytes[0];
+    if (key == '\t') {
+        if (agent_view.*) |*view| {
+            if (view.return_mode == .graph) return false;
+            if (currentMode.* == .agent) {
+                mode.changeMode(currentMode, view.return_mode);
+            } else {
+                view.return_mode = currentMode.*;
+                mode.changeMode(currentMode, .agent);
+            }
+        }
+        return false;
+    }
     if (key == 'g' and (currentMode.* == .graph or currentMode.* == .normal)) {
         const node = if (currentMode.* == .graph)
             graph.getNodeAtCursor(nodes, canvas.cursor) catch return false
@@ -135,13 +147,8 @@ fn processKeyPress(
                 },
         
                 '\x1b' => {
-                    mode.changeMode(
-                        currentMode,
-                        if (currentMode.* == .insert)
-                            .normal
-                        else
-                            .graph,
-                    );
+                    agent_view.* = null;
+                    mode.changeMode(currentMode, .graph);
                 },
         
                 'j', 'k' => {
@@ -149,7 +156,7 @@ fn processKeyPress(
                         content,
                         textCursor.*,
                         key == 'j',
-                        renderer.editorTextWidth(ws),
+                        renderer.editorTextWidth(ws, agent_view.* != null),
                     );
                 },
         
@@ -347,6 +354,9 @@ pub fn main(init: std.process.Init) !void {
             const state = pane.state;
             const reply = if (state.message.len == 0) state.result else null;
             frame.agent_full_width = pane.return_mode == .graph;
+            if (!frame.agent_full_width) {
+                frame.agent_editor_mode = if (currentMode == .agent) pane.return_mode else currentMode;
+            }
             frame.agent_question = state.question.items;
             frame.agent_model = if (state.config) |config| config.agent.model else |_| "";
             frame.agent_message = if (reply) |result| result.text else state.message;

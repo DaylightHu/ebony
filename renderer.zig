@@ -63,8 +63,12 @@ fn graphCols(ws: std.posix.winsize, currentMode: Mode) u16 {
     return if (currentMode == .graph) ws.col else ws.col / 2;
 }
 
-pub fn editorTextWidth(ws: std.posix.winsize) usize {
+pub fn editorTextWidth(ws: std.posix.winsize, agent_open: bool) usize {
     // Keep a cell for the cursor at the end of a line that fills the editor.
+    if (agent_open) {
+        const divider = agentDividerColumn(ws, false);
+        return (if (divider == 0) ws.col else divider - 1) -| 1;
+    }
     return @as(usize, ws.col) -| (@as(usize, graphCols(ws, .normal)) + 2);
 }
 
@@ -166,6 +170,7 @@ pub const Frame = struct {
     message: []const u8 = "",
     geometry_revision: u64 = 0,
     agent_full_width: bool = false,
+    agent_editor_mode: ?Mode = null,
     agent_question: []const u8 = "",
     agent_model: []const u8 = "",
     agent_message: []const u8 = "",
@@ -247,7 +252,7 @@ pub const RenderState = struct {
             try clearScreen(writer);
         }
 
-        const edge_key: ?EdgeKey = if (self.kitty_edges and frame.current_mode != .agent) EdgeKey.fromFrame(ws, frame) else null;
+        const edge_key: ?EdgeKey = if (self.kitty_edges and frame.current_mode != .agent and frame.agent_editor_mode == null) EdgeKey.fromFrame(ws, frame) else null;
         var has_edge_image = self.has_edge_image;
         var edge_wrote = false;
         if (reset or !std.meta.eql(self.edge_key, edge_key)) {
@@ -469,21 +474,34 @@ fn drawBox(
     if (visible.bottom == bounds.bottom) drawHorizontal(frame, bounds.bottom, visible, bounds, border, false, color);
 }
 
-fn dividerColumn(ws: std.posix.winsize, current_mode: Mode, agent_full_width: bool) u16 {
-    return if (current_mode == .agent and (agent_full_width or ws.col < 72)) 0 else graphCols(ws, .normal) + 1;
+fn agentDividerColumn(ws: std.posix.winsize, full_width: bool) u16 {
+    return if (full_width or ws.col < 72) 0 else graphCols(ws, .normal) + 1;
+}
+
+fn drawDivider(target: TextFrame, rows: u16, col: u16) void {
+    for (0..rows) |y| target.putGlyph(@intCast(y + 1), col, heavyBorder.vertical, 1, .default);
 }
 
 fn drawTextFrame(target: TextFrame, ws: std.posix.winsize, frame: Frame, editor_top: *usize) !Cursor {
-    const divider_col: i64 = dividerColumn(ws, frame.current_mode, frame.agent_full_width);
-    const pane_col = divider_col + 1;
-    if (frame.current_mode != .graph and divider_col > 0) {
-        for (0..ws.row) |y| target.putGlyph(@intCast(y + 1), divider_col, heavyBorder.vertical, 1, .default);
-    }
-    if (frame.current_mode == .agent) {
-        if (divider_col > 0) try drawContent(target, 1, ws.row, 1, @intCast(divider_col - 1), frame.description, 0, &.{});
-        return drawAgentPane(target, ws, pane_col, frame);
+    if (frame.current_mode == .agent or frame.agent_editor_mode != null) {
+        const divider = agentDividerColumn(ws, frame.agent_full_width);
+        const editor_mode = frame.agent_editor_mode orelse .normal;
+        const agent_focused = frame.current_mode == .agent;
+        if (divider == 0) {
+            // Narrow terminals show the focused pane at full width.
+            if (agent_focused) return drawAgentPane(target, ws, 1, frame);
+            return drawEditorPane(target, ws.row, 1, ws.col, editor_mode, frame, editor_top);
+        }
+
+        drawDivider(target, ws.row, divider);
+        const editor_cursor = try drawEditorPane(target, ws.row, 1, divider - 1, editor_mode, frame, editor_top);
+        const agent_cursor = try drawAgentPane(target, ws, divider + 1, frame);
+        return if (agent_focused) agent_cursor else editor_cursor;
     }
 
+    const divider = graphCols(ws, .normal) + 1;
+    const pane_col = divider + 1;
+    if (frame.current_mode != .graph) drawDivider(target, ws.row, divider);
     const viewport = getViewport(ws, frame.current_mode);
     for (frame.nodes) |node| {
         if (node == frame.moving_node) continue;
@@ -497,33 +515,45 @@ fn drawTextFrame(target: TextFrame, ws: std.posix.winsize, frame: Frame, editor_
         try drawBox(viewport, target, screenBox(center, graph.getBoundingBox(node)), node, heavyBorder, true);
     }
 
-    var position: ScreenPosition = undefined;
     if (frame.current_mode != .graph) {
-        const pane_width = ws.col - divider_col;
-        const text_width = editorTextWidth(ws);
-        const caret = try text.visualCursor(frame.description, frame.text_cursor, text_width);
-        const body_rows: usize = ws.row -| 1;
-        editor_top.* = @min(editor_top.*, caret.row);
-        editor_top.* = @max(editor_top.*, caret.row -| (body_rows -| 1));
-        if (pane_width >= 4) try drawContent(target, 1, ws.row, pane_col, text_width, frame.description, editor_top.*, &.{});
-        position = .{ .x = pane_col + @as(i64, @intCast(caret.col)), .y = @intCast(caret.row - editor_top.* + 1) };
-        const flag = if (frame.current_mode == .normal) " --NORMAL--" else " --INSERT--";
-        try target.putText(ws.row, pane_col, flag);
-    } else {
-        position = frame.view.project(frame.view.cursor, ws.col, ws.row);
+        return drawEditorPane(target, ws.row, pane_col, ws.col, frame.current_mode, frame, editor_top);
     }
-    if (frame.message.len != 0 and pane_col < ws.col) {
-        const visible = try text.truncate(frame.message, @intCast(ws.col - pane_col));
-        target.clear(ws.row, pane_col, ws.col);
-        try target.putText(ws.row, pane_col, visible.content);
-    }
+    try drawStatus(target, ws.row, pane_col, ws.col, frame.message);
+    const position = frame.view.project(frame.view.cursor, ws.col, ws.row);
     return .{
         .position = .{
             .x = std.math.clamp(position.x, 1, ws.col),
             .y = std.math.clamp(position.y, 1, ws.row),
         },
-        .style = if (frame.current_mode == .insert) 6 else 2,
+        .style = 2,
     };
+}
+
+fn drawEditorPane(target: TextFrame, rows: u16, first_col: u16, last_col: u16, editor_mode: Mode, frame: Frame, editor_top: *usize) !Cursor {
+    const pane_width = (@as(usize, last_col) + 1) -| first_col;
+    const text_width = pane_width -| 1;
+    const caret = try text.visualCursor(frame.description, frame.text_cursor, text_width);
+    const body_rows: usize = rows -| 1;
+    editor_top.* = @min(editor_top.*, caret.row);
+    editor_top.* = @max(editor_top.*, caret.row -| (body_rows -| 1));
+    if (pane_width >= 4) try drawContent(target, 1, rows, first_col, text_width, frame.description, editor_top.*, &.{});
+    const flag = if (editor_mode == .normal) " --NORMAL--" else " --INSERT--";
+    try target.putText(rows, first_col, flag);
+    try drawStatus(target, rows, first_col, last_col, frame.message);
+    return .{
+        .position = .{
+            .x = @min(last_col, @as(i64, first_col) + @as(i64, @intCast(caret.col))),
+            .y = @intCast(caret.row - editor_top.* + 1),
+        },
+        .style = if (editor_mode == .insert) 6 else 2,
+    };
+}
+
+fn drawStatus(target: TextFrame, row: u16, first_col: u16, last_col: u16, message: []const u8) !void {
+    if (message.len == 0 or first_col >= last_col) return;
+    const visible = try text.truncate(message, last_col - first_col);
+    target.clear(row, first_col, last_col);
+    try target.putText(row, first_col, visible.content);
 }
 
 const agent_input_rows = 3;
@@ -534,7 +564,7 @@ fn agentReplyRows(ws: std.posix.winsize, width: usize) u16 {
 }
 
 pub fn agentReplyLimit(ws: std.posix.winsize, reply: []const u8, full_width: bool) !usize {
-    const width = ws.col -| dividerColumn(ws, .agent, full_width);
+    const width = ws.col -| agentDividerColumn(ws, full_width);
     var lines = text.VisualLines.init(reply, width);
     var rows: usize = 0;
     while (try lines.next()) |_| rows += 1;
