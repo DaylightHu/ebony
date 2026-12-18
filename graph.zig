@@ -14,12 +14,67 @@ pub const GeometryRevision = struct {
     }
 };
 
+pub const ExploreReply = struct {
+    pub const Link = struct { start: usize, end: usize, url: []const u8 };
+
+    text: []const u8,
+    links: []Link = &.{},
+
+    pub fn deinit(self: ExploreReply, allocator: std.mem.Allocator) void {
+        for (self.links) |link| allocator.free(link.url);
+        allocator.free(self.links);
+        allocator.free(self.text);
+    }
+
+    pub fn clone(self: ExploreReply, allocator: std.mem.Allocator) !ExploreReply {
+        const text_copy = try allocator.dupe(u8, self.text);
+        errdefer allocator.free(text_copy);
+        const links = try allocator.alloc(Link, self.links.len);
+        errdefer allocator.free(links);
+        var copied: usize = 0;
+        errdefer for (links[0..copied]) |link| allocator.free(link.url);
+        for (self.links, links) |link, *dest| {
+            if (link.start >= link.end or link.end > self.text.len or
+                std.mem.findAny(u8, link.url, "\x1b\x07\r\n") != null)
+                return error.InvalidExploreLink;
+            dest.* = .{ .start = link.start, .end = link.end, .url = try allocator.dupe(u8, link.url) };
+            copied += 1;
+        }
+        return .{ .text = text_copy, .links = links };
+    }
+};
+
+pub const ExploreTurn = struct {
+    question: []const u8,
+    reply: ?ExploreReply = null,
+    from_child: ?[]const u8 = null,
+
+    pub fn deinit(self: ExploreTurn, allocator: std.mem.Allocator) void {
+        allocator.free(self.question);
+        if (self.reply) |reply| reply.deinit(allocator);
+        if (self.from_child) |title| allocator.free(title);
+    }
+
+    pub fn clone(self: ExploreTurn, allocator: std.mem.Allocator) !ExploreTurn {
+        const question = try allocator.dupe(u8, self.question);
+        errdefer allocator.free(question);
+        const from_child = if (self.from_child) |title| try allocator.dupe(u8, title) else null;
+        errdefer if (from_child) |title| allocator.free(title);
+        return .{
+            .question = question,
+            .from_child = from_child,
+            .reply = if (self.reply) |reply| try reply.clone(allocator) else null,
+        };
+    }
+};
+
 pub const Node = struct {
     id: u64,
     parent: ?*const Node = null,
     pos: Position,
     description: std.ArrayList(u8) = .empty,
     boxWidth: i16,
+    explore_turns: std.ArrayList(ExploreTurn) = .empty,
 };
 
 pub const Edge = struct {
@@ -93,7 +148,7 @@ pub fn createNode(nodes: *std.ArrayList(*Node), allocator: std.mem.Allocator, cu
 
     try description.appendSlice(
         allocator,
-        "New Node\nHello, World! This is ur new node\n你好世界,这是你的新节点",
+        "New Node",
     );
 
     const node = try allocator.create(Node);
@@ -161,6 +216,8 @@ pub fn removeNodeAtCursor(nodes: *std.ArrayList(*Node), cursor: Position, geomet
 }
 
 pub fn destroyNode(node: *Node, allocator: std.mem.Allocator) void {
+    for (node.explore_turns.items) |turn| turn.deinit(allocator);
+    node.explore_turns.deinit(allocator);
     node.description.deinit(allocator);
     allocator.destroy(node);
 }

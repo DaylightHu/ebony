@@ -9,6 +9,7 @@ const SavedNode = struct {
     parent: ?u64,
     pos: graph.Position,
     description: []const u8,
+    explore_turns: []const graph.ExploreTurn = &.{},
 };
 
 const SavedGraph = struct {
@@ -50,6 +51,7 @@ pub fn save(writer: *std.Io.Writer, nodes: []const *Node, nextId: u64) !void {
             .parent = if (node.parent) |parent| parent.id else null,
             .pos = node.pos,
             .description = node.description.items,
+            .explore_turns = node.explore_turns.items,
         });
     }
 
@@ -111,6 +113,13 @@ pub fn load(
 
         nodes.appendAssumeCapacity(node);
         entry.value_ptr.* = .{ .node = node };
+    }
+
+    for (saved.nodes, nodes.items) |item, node| {
+        try node.explore_turns.ensureTotalCapacity(allocator, item.explore_turns.len);
+        for (item.explore_turns) |turn| {
+            node.explore_turns.appendAssumeCapacity(try turn.clone(allocator));
+        }
     }
 
     // Restore parent pointers.
