@@ -173,6 +173,7 @@ pub const Frame = struct {
     agent_full_width: bool = false,
     agent_editor_mode: ?Mode = null,
     agent_question: []const u8 = "",
+    agent_help: []const u8 = "",
     agent_model: []const u8 = "",
     agent_message: []const u8 = "",
     agent_reply_links: []const ReplyLink = &.{},
@@ -760,6 +761,13 @@ fn drawAgentPane(target: TextFrame, ws: std.posix.winsize, pane_col: i64, frame:
             const label_col = box.left + @divTrunc(box.right - box.left + 1 - label_width, 2);
             target.clear(box.top, label_col - 1, label_col + label_width);
             try target.putText(box.top, label_col, frame.agent_model);
+        }
+
+        if (frame.agent_help.len != 0) {
+            const inner_width: usize = @intCast(box.right - box.left - 3);
+            const help = try text.clipColumns(frame.agent_help, 0, inner_width);
+            target.clear(box.bottom, box.left + 1, box.left + 2 + @as(i64, @intCast(try text.displayWidth(help.content))));
+            try target.putText(box.bottom, box.left + 2, help.content);
         }
 
         const input_row = box.top + 1;
