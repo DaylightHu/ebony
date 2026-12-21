@@ -378,6 +378,7 @@ pub fn main(init: std.process.Init) !void {
             .agent_sessions = if (agent_view == null) &sessions else null,
         };
         const visible_agent = if (agent_view) |pane| pane.state else null;
+        var can_delete_turn = false;
         if (agent_view) |pane| {
             const state = pane.state;
             const turn = state.selectedTurn();
@@ -385,11 +386,16 @@ pub fn main(init: std.process.Init) !void {
             const turn_count = pane.node.explore_turns.items.len;
             const from_child = if (turn) |entry| entry.from_child else null;
             const label = if (from_child != null) "Note from child" else "History";
+            can_delete_turn = currentMode == .agent and state.pending == null and
+                state.message.len == 0 and turn != null and from_child == null;
+            const delete_help = if (can_delete_turn) " | ^X Delete turn" else "";
             const parent_help = if (pane.node.parent != null) " | ^G Parent | ^R Return draft as note" else "";
-            frame.agent_help = if (save_error.len != 0)
+            frame.agent_help = if (editMessage.len != 0 and currentMode == .agent)
+                editMessage
+            else if (save_error.len != 0)
                 std.fmt.bufPrint(&agent_help, "Save failed ({s}). Esc, then s to retry.", .{save_error}) catch "Save failed."
             else if (turn_count != 0)
-                std.fmt.bufPrint(&agent_help, "{s} {d}/{d} | ^P/^N{s}", .{ label, state.turn_index + 1, turn_count, parent_help }) catch "^P/^N History"
+                std.fmt.bufPrint(&agent_help, "{s} {d}/{d} | ^P/^N{s}{s}", .{ label, state.turn_index + 1, turn_count, delete_help, parent_help }) catch "^P/^N History"
             else if (pane.node.parent != null)
                 "^G Parent | ^R Return draft as note"
             else "";
@@ -432,7 +438,22 @@ pub fn main(init: std.process.Init) !void {
         const key = event_key orelse continue;
 
         editMessage = "";
-        if (currentMode == .graph and key[0] == 's') {
+        if (currentMode == .agent and key[0] == 0x18) { // Ctrl+X deletes the displayed turn.
+            if (!can_delete_turn) continue;
+            const state = agent_view.?.state;
+            const turns = &state.node.explore_turns;
+            const index = state.turn_index;
+            const turn = turns.orderedRemove(index);
+            storage.saveFile(io, path, nodes.items, nextId) catch {
+                turns.insertAssumeCapacity(index, turn);
+                editMessage = "Delete failed. ^X to retry.";
+                continue;
+            };
+            turn.deinit(allocator);
+            state.selectTurn(@min(index, turns.items.len -| 1));
+            save_error = "";
+            editMessage = "Turn deleted";
+        } else if (currentMode == .graph and key[0] == 's') {
             editMessage = "Saved";
             save_error = "";
             storage.saveFile(io, path, nodes.items, nextId) catch |err| {
