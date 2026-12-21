@@ -385,19 +385,14 @@ pub fn main(init: std.process.Init) !void {
             const reply = if (state.message.len == 0) if (turn) |entry| entry.reply else null else null;
             const turn_count = pane.node.explore_turns.items.len;
             const from_child = if (turn) |entry| entry.from_child else null;
-            const label = if (from_child != null) "Note from child" else "History";
             can_delete_turn = currentMode == .agent and state.pending == null and
                 state.message.len == 0 and turn != null and from_child == null;
-            const delete_help = if (can_delete_turn) " | ^X Delete turn" else "";
-            const parent_help = if (pane.node.parent != null) " | ^G Parent | ^R Return draft as note" else "";
             frame.agent_help = if (editMessage.len != 0 and currentMode == .agent)
                 editMessage
             else if (save_error.len != 0)
-                std.fmt.bufPrint(&agent_help, "Save failed ({s}). Esc, then s to retry.", .{save_error}) catch "Save failed."
+                std.fmt.bufPrint(&agent_help, "Save failed ({s}).", .{save_error}) catch "Save failed."
             else if (turn_count != 0)
-                std.fmt.bufPrint(&agent_help, "{s} {d}/{d} | ^P/^N{s}{s}", .{ label, state.turn_index + 1, turn_count, delete_help, parent_help }) catch "^P/^N History"
-            else if (pane.node.parent != null)
-                "^G Parent | ^R Return draft as note"
+                std.fmt.bufPrint(&agent_help, "{d}/{d} | ^P/^N |", .{ state.turn_index + 1, turn_count }) catch ""
             else "";
             frame.agent_full_width = pane.return_mode == .graph;
             if (!frame.agent_full_width) {
@@ -446,7 +441,7 @@ pub fn main(init: std.process.Init) !void {
             const turn = turns.orderedRemove(index);
             storage.saveFile(io, path, nodes.items, nextId) catch {
                 turns.insertAssumeCapacity(index, turn);
-                editMessage = "Delete failed. ^X to retry.";
+                editMessage = "Delete failed.";
                 continue;
             };
             turn.deinit(allocator);
