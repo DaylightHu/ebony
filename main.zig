@@ -385,11 +385,14 @@ pub fn main(init: std.process.Init) !void {
             const turn_count = pane.node.explore_turns.items.len;
             const from_child = if (turn) |entry| entry.from_child else null;
             const label = if (from_child != null) "Note from child" else "History";
+            const delete_help = if (currentMode == .agent and reply != null) " | ^X Delete reply" else "";
             const parent_help = if (pane.node.parent != null) " | ^G Parent | ^R Return draft as note" else "";
-            frame.agent_help = if (save_error.len != 0)
+            frame.agent_help = if (editMessage.len != 0 and currentMode == .agent)
+                editMessage
+            else if (save_error.len != 0)
                 std.fmt.bufPrint(&agent_help, "Save failed ({s}). Esc, then s to retry.", .{save_error}) catch "Save failed."
             else if (turn_count != 0)
-                std.fmt.bufPrint(&agent_help, "{s} {d}/{d} | ^P/^N{s}", .{ label, state.turn_index + 1, turn_count, parent_help }) catch "^P/^N History"
+                std.fmt.bufPrint(&agent_help, "{s} {d}/{d} | ^P/^N{s}{s}", .{ label, state.turn_index + 1, turn_count, delete_help, parent_help }) catch "^P/^N History"
             else if (pane.node.parent != null)
                 "^G Parent | ^R Return draft as note"
             else "";
@@ -432,7 +435,23 @@ pub fn main(init: std.process.Init) !void {
         const key = event_key orelse continue;
 
         editMessage = "";
-        if (currentMode == .graph and key[0] == 's') {
+        if (currentMode == .agent and key[0] == 0x18) { // Ctrl+X deletes the displayed reply.
+            const state = agent_view.?.state;
+            if (state.pending != null or state.message.len != 0) continue;
+            const selected = state.selectedTurn() orelse continue;
+            const reply = selected.reply orelse continue;
+            const turn = &state.node.explore_turns.items[state.turn_index];
+            turn.reply = null;
+            storage.saveFile(io, path, nodes.items, nextId) catch {
+                turn.reply = reply;
+                editMessage = "Delete failed. ^X to retry.";
+                continue;
+            };
+            reply.deinit(allocator);
+            state.selectTurn(state.turn_index);
+            save_error = "";
+            editMessage = "Reply deleted | ^P/^N";
+        } else if (currentMode == .graph and key[0] == 's') {
             editMessage = "Saved";
             save_error = "";
             storage.saveFile(io, path, nodes.items, nextId) catch |err| {
