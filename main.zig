@@ -378,6 +378,7 @@ pub fn main(init: std.process.Init) !void {
             .agent_sessions = if (agent_view == null) &sessions else null,
         };
         const visible_agent = if (agent_view) |pane| pane.state else null;
+        var can_delete_turn = false;
         if (agent_view) |pane| {
             const state = pane.state;
             const turn = state.selectedTurn();
@@ -385,7 +386,9 @@ pub fn main(init: std.process.Init) !void {
             const turn_count = pane.node.explore_turns.items.len;
             const from_child = if (turn) |entry| entry.from_child else null;
             const label = if (from_child != null) "Note from child" else "History";
-            const delete_help = if (currentMode == .agent and reply != null) " | ^X Delete reply" else "";
+            can_delete_turn = currentMode == .agent and state.pending == null and
+                state.message.len == 0 and turn != null and from_child == null;
+            const delete_help = if (can_delete_turn) " | ^X Delete turn" else "";
             const parent_help = if (pane.node.parent != null) " | ^G Parent | ^R Return draft as note" else "";
             frame.agent_help = if (editMessage.len != 0 and currentMode == .agent)
                 editMessage
@@ -435,22 +438,21 @@ pub fn main(init: std.process.Init) !void {
         const key = event_key orelse continue;
 
         editMessage = "";
-        if (currentMode == .agent and key[0] == 0x18) { // Ctrl+X deletes the displayed reply.
+        if (currentMode == .agent and key[0] == 0x18) { // Ctrl+X deletes the displayed turn.
+            if (!can_delete_turn) continue;
             const state = agent_view.?.state;
-            if (state.pending != null or state.message.len != 0) continue;
-            const selected = state.selectedTurn() orelse continue;
-            const reply = selected.reply orelse continue;
-            const turn = &state.node.explore_turns.items[state.turn_index];
-            turn.reply = null;
+            const turns = &state.node.explore_turns;
+            const index = state.turn_index;
+            const turn = turns.orderedRemove(index);
             storage.saveFile(io, path, nodes.items, nextId) catch {
-                turn.reply = reply;
+                turns.insertAssumeCapacity(index, turn);
                 editMessage = "Delete failed. ^X to retry.";
                 continue;
             };
-            reply.deinit(allocator);
-            state.selectTurn(state.turn_index);
+            turn.deinit(allocator);
+            state.selectTurn(@min(index, turns.items.len -| 1));
             save_error = "";
-            editMessage = "Reply deleted | ^P/^N";
+            editMessage = "Turn deleted";
         } else if (currentMode == .graph and key[0] == 's') {
             editMessage = "Saved";
             save_error = "";
