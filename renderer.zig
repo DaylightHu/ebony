@@ -104,7 +104,7 @@ const inputBorder: Border = .{
 
 const Foreground = enum(u1) { default, red };
 const CellKind = enum(u2) { single, wide, continuation };
-const LinkIndex = u8;
+const LinkIndex = u32;
 const Cell = packed struct {
     glyph: u21 = ' ',
     kind: CellKind = .single,
@@ -871,4 +871,29 @@ test "an Agent source keeps one hyperlink target across wrapped rows" {
     try std.testing.expectEqual(@as(LinkIndex, 1), rendered.row(5)[4].link);
     try std.testing.expectEqual(@as(LinkIndex, 1), rendered.row(6)[0].link);
     try std.testing.expect(std.mem.find(u8, output.written(), "\x1b]8;;" ++ url ++ "\x1b\\") != null);
+}
+
+test "an Agent source is still clickable beyond 255 links" {
+    const last_url = "https://example.org/last";
+    var description: [513]u8 = undefined;
+    var links: [257]ReplyLink = undefined;
+    for (&links, 0..) |*link, index| {
+        link.* = .{ .start = index * 2, .end = index * 2 + 1, .url = "https://example.org/first" };
+    }
+    for (0..256) |index| description[index * 2 ..][0..2].* = "A\n".*;
+    description[512] = 'B';
+    links[256].url = last_url;
+    const ws: std.posix.winsize = .{ .row = 12, .col = 36, .xpixel = 0, .ypixel = 0 };
+    var display = RenderState.init(std.testing.allocator, false);
+    defer display.deinit();
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    try display.present(&output.writer, ws, .{
+        .nodes = &.{},
+        .current_mode = .agent,
+        .agent_message = &description,
+        .agent_reply_links = &links,
+        .agent_reply_scroll = 256,
+    });
+    try std.testing.expect(std.mem.find(u8, output.written(), "\x1b]8;;" ++ last_url ++ "\x1b\\") != null);
 }

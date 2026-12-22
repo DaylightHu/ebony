@@ -266,7 +266,7 @@ fn processKeyPress(
                 0x0e => agentState.selectTurn(@min(agentState.turn_index + 1, view.node.explore_turns.items.len -| 1)), // Ctrl+N
                 '\n', 0x0b, 0x04, 0x15 => { // Ctrl+J / Ctrl+K, with Ctrl+D / Ctrl+U as aliases.
                     const turn = agentState.selectedTurn() orelse return false;
-                    const reply_text = if (turn.reply) |reply| reply.text else turn.question;
+                    const reply_text = if (turn.reply) |reply| reply.displayContent().text else turn.question;
                     const limit = try renderer.agentReplyLimit(ws, reply_text, view.return_mode == .graph);
                     const top = @min(agentState.reply_scroll, limit);
                     agentState.reply_scroll = if (key == '\n' or key == 0x04) @min(top + 1, limit) else top -| 1;
@@ -383,6 +383,7 @@ pub fn main(init: std.process.Init) !void {
             const state = pane.state;
             const turn = state.selectedTurn();
             const reply = if (state.message.len == 0) if (turn) |entry| entry.reply else null else null;
+            const content = if (reply) |result| result.displayContent() else null;
             const turn_count = pane.node.explore_turns.items.len;
             const from_child = if (turn) |entry| entry.from_child else null;
             can_delete_turn = currentMode == .agent and state.pending == null and
@@ -400,8 +401,8 @@ pub fn main(init: std.process.Init) !void {
             }
             frame.agent_question = state.question.items;
             frame.agent_model = if (state.config) |config| config.agent.model else |_| "";
-            frame.agent_message = if (reply) |result| result.text else if (state.message.len != 0) state.message else if (turn) |entry| entry.question else "";
-            frame.agent_reply_links = if (reply) |result| result.links else &.{};
+            frame.agent_message = if (content) |displayed| displayed.text else if (state.message.len != 0) state.message else if (turn) |entry| entry.question else "";
+            frame.agent_reply_links = if (content) |displayed| displayed.links else &.{};
             frame.agent_reply_scroll = state.reply_scroll;
             frame.agent_reply_revision = state.reply_revision;
         }

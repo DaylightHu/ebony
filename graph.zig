@@ -17,30 +17,60 @@ pub const GeometryRevision = struct {
 pub const ExploreReply = struct {
     pub const Link = struct { start: usize, end: usize, url: []const u8 };
 
+    pub const Content = struct {
+        text: []const u8,
+        links: []Link = &.{},
+
+        pub fn deinit(self: Content, allocator: std.mem.Allocator) void {
+            for (self.links) |link| allocator.free(link.url);
+            allocator.free(self.links);
+            allocator.free(self.text);
+        }
+
+        fn clone(self: Content, allocator: std.mem.Allocator) !Content {
+            const text_copy = try allocator.dupe(u8, self.text);
+            errdefer allocator.free(text_copy);
+            const links = try allocator.alloc(Link, self.links.len);
+            errdefer allocator.free(links);
+            var copied: usize = 0;
+            errdefer for (links[0..copied]) |link| allocator.free(link.url);
+            for (self.links, links) |link, *dest| {
+                if (link.start >= link.end or link.end > self.text.len or
+                    std.mem.findAny(u8, link.url, "\x1b\x07\r\n") != null)
+                    return error.InvalidExploreLink;
+                dest.* = .{ .start = link.start, .end = link.end, .url = try allocator.dupe(u8, link.url) };
+                copied += 1;
+            }
+            return .{ .text = text_copy, .links = links };
+        }
+    };
+
     text: []const u8,
     links: []Link = &.{},
+    overview: ?Content = null,
+
+    fn details(self: ExploreReply) Content {
+        return .{ .text = self.text, .links = self.links };
+    }
+
+    pub fn displayContent(self: ExploreReply) Content {
+        // New replies always save an overview or an error. Older replies only have details.
+        return self.overview orelse self.details();
+    }
 
     pub fn deinit(self: ExploreReply, allocator: std.mem.Allocator) void {
-        for (self.links) |link| allocator.free(link.url);
-        allocator.free(self.links);
-        allocator.free(self.text);
+        self.details().deinit(allocator);
+        if (self.overview) |overview| overview.deinit(allocator);
     }
 
     pub fn clone(self: ExploreReply, allocator: std.mem.Allocator) !ExploreReply {
-        const text_copy = try allocator.dupe(u8, self.text);
-        errdefer allocator.free(text_copy);
-        const links = try allocator.alloc(Link, self.links.len);
-        errdefer allocator.free(links);
-        var copied: usize = 0;
-        errdefer for (links[0..copied]) |link| allocator.free(link.url);
-        for (self.links, links) |link, *dest| {
-            if (link.start >= link.end or link.end > self.text.len or
-                std.mem.findAny(u8, link.url, "\x1b\x07\r\n") != null)
-                return error.InvalidExploreLink;
-            dest.* = .{ .start = link.start, .end = link.end, .url = try allocator.dupe(u8, link.url) };
-            copied += 1;
-        }
-        return .{ .text = text_copy, .links = links };
+        const full = try self.details().clone(allocator);
+        errdefer full.deinit(allocator);
+        return .{
+            .text = full.text,
+            .links = full.links,
+            .overview = if (self.overview) |overview| try overview.clone(allocator) else null,
+        };
     }
 };
 
