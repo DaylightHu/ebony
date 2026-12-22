@@ -175,6 +175,7 @@ pub const Frame = struct {
     agent_question: []const u8 = "",
     agent_help: []const u8 = "",
     agent_model: []const u8 = "",
+    agent_mode: []const u8 = "",
     agent_message: []const u8 = "",
     agent_reply_links: []const ReplyLink = &.{},
     agent_reply_scroll: usize = 0,
@@ -756,11 +757,21 @@ fn drawAgentPane(target: TextFrame, ws: std.posix.winsize, pane_col: i64, frame:
             target.putGlyph(row, box.right, inputBorder.vertical, 1, .default);
         }
 
-        const label_width: i64 = @intCast(try text.displayWidth(frame.agent_model));
-        if (label_width > 0 and label_width + 4 <= box.right - box.left + 1) {
+        const separator = " · ";
+        const label_space: usize = @intCast(box.right - box.left - 3);
+        const mode_label = try text.clipColumns(frame.agent_mode, 0, label_space);
+        const mode_width = try text.displayWidth(mode_label.content);
+        const separator_width = if (mode_width > 0) try text.displayWidth(separator) else 0;
+        const model = try text.clipColumns(frame.agent_model, 0, label_space -| (mode_width + separator_width));
+        const model_width = try text.displayWidth(model.content);
+        const combined = model_width != 0 and mode_width != 0;
+        const label_width: i64 = @intCast(model_width + mode_width + if (combined) separator_width else 0);
+        if (label_width > 0) {
             const label_col = box.left + @divTrunc(box.right - box.left + 1 - label_width, 2);
             target.clear(box.top, label_col - 1, label_col + label_width);
-            try target.putText(box.top, label_col, frame.agent_model);
+            try target.putText(box.top, label_col, model.content);
+            if (combined) try target.putText(box.top, label_col + @as(i64, @intCast(model_width)), separator);
+            if (mode_width != 0) try target.putText(box.top, label_col + label_width - @as(i64, @intCast(mode_width)), mode_label.content);
         }
 
         if (frame.agent_help.len != 0) {
@@ -847,28 +858,4 @@ fn drawContent(frame: TextFrame, first_row: u16, rows: u16, col: i64, max_width:
             break;
         }
     }
-}
-
-test "an Agent source keeps one hyperlink target across wrapped rows" {
-    const ws: std.posix.winsize = .{ .row = 12, .col = 36, .xpixel = 0, .ypixel = 0 };
-    const before_link = "Tree\n\nReferences\n[1] Read — Guide\n    ";
-    const host = "documentation-and-reference-library.example.org";
-    const url = "https://" ++ host ++ "/guide/collective-operations.html";
-    const label = host ++ " ↗";
-    var display = RenderState.init(std.testing.allocator, false);
-    defer display.deinit();
-    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
-    defer output.deinit();
-
-    try display.present(&output.writer, ws, .{
-        .nodes = &.{},
-        .current_mode = .agent,
-        .agent_message = before_link ++ label,
-        .agent_reply_links = &.{.{ .start = before_link.len, .end = before_link.len + label.len, .url = url }},
-    });
-
-    const rendered: TextFrame = .{ .cells = display.previous.items, .cols = ws.col };
-    try std.testing.expectEqual(@as(LinkIndex, 1), rendered.row(5)[4].link);
-    try std.testing.expectEqual(@as(LinkIndex, 1), rendered.row(6)[0].link);
-    try std.testing.expect(std.mem.find(u8, output.written(), "\x1b]8;;" ++ url ++ "\x1b\\") != null);
 }

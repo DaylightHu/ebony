@@ -16,9 +16,22 @@ pub const GeometryRevision = struct {
 
 pub const ExploreReply = struct {
     pub const Link = struct { start: usize, end: usize, url: []const u8 };
+    // The v1 .eb schema stores reply text and link offsets. The original
+    // reader can open the complete text, including the research record.
+    pub const archive_boundary = "\n\n\x1eResearch record\n";
 
     text: []const u8,
     links: []Link = &.{},
+
+    pub fn visibleText(self: ExploreReply) []const u8 {
+        const end = std.mem.find(u8, self.text, archive_boundary) orelse self.text.len;
+        return self.text[0..end];
+    }
+
+    pub fn archivedText(self: ExploreReply) ?[]const u8 {
+        const end = std.mem.find(u8, self.text, archive_boundary) orelse return null;
+        return self.text[end + archive_boundary.len ..];
+    }
 
     pub fn deinit(self: ExploreReply, allocator: std.mem.Allocator) void {
         for (self.links) |link| allocator.free(link.url);

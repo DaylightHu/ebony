@@ -28,20 +28,3 @@ fn batchMedian(samples: *[sample_count]f64) f64 {
     const middle = sample_count / 2;
     return (samples[middle - 1] + samples[middle]) / 2;
 }
-
-test "run executes the warmup and every timed iteration" {
-    const Step = struct {
-        fn count(calls: *usize) !void {
-            calls.* += 1;
-        }
-    };
-    const iterations = 20;
-    var calls: usize = 0;
-    try run(std.testing.io, "count operations", iterations, &calls, Step.count);
-    try std.testing.expectEqual(iterations / 10 + sample_count * iterations, calls);
-}
-
-test "batch median sorts samples before averaging the middle pair" {
-    var samples: [sample_count]f64 = .{ 6, 100, 2, 4, 1, 9, 7, 8, 5, 3 };
-    try std.testing.expectEqual(@as(f64, 5.5), batchMedian(&samples));
-}

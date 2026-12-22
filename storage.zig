@@ -3,19 +3,73 @@ const graph = @import("graph.zig");
 
 const Node = graph.Node;
 
-// 保存的结构体和普通的不一样所以索性重新定义了
-const SavedNode = struct {
-    id: u64,
-    parent: ?u64,
-    pos: graph.Position,
-    description: []const u8,
-    explore_turns: []const graph.ExploreTurn = &.{},
+fn SavedNode(comptime Turn: type) type {
+    return struct {
+        id: u64,
+        parent: ?u64,
+        pos: graph.Position,
+        description: []const u8,
+        explore_turns: []const Turn = &.{},
+    };
+}
+
+// Earlier patches extended v1. Accept those fields on load and write the
+// original v1 shape so either Ebony binary can open the file after saving.
+const SavedTurn = struct {
+    question: []const u8,
+    from_child: ?[]const u8 = null,
+    mode: ?enum { expand, research } = null,
+    reply: ?SavedReply = null,
+
+    fn clone(self: SavedTurn, allocator: std.mem.Allocator) !graph.ExploreTurn {
+        const question = try allocator.dupe(u8, self.question);
+        errdefer allocator.free(question);
+        const from_child = if (self.from_child) |title| try allocator.dupe(u8, title) else null;
+        errdefer if (from_child) |title| allocator.free(title);
+        const reply = if (self.reply) |saved|
+            try saved.clone(allocator)
+        else if (self.mode != null)
+            graph.ExploreReply{ .text = try allocator.dupe(u8, "Research was interrupted before a result was saved.") }
+        else
+            null;
+        return .{ .question = question, .from_child = from_child, .reply = reply };
+    }
+};
+
+const SavedReply = struct {
+    text: []const u8,
+    links: []graph.ExploreReply.Link = &.{},
+    overview: ?graph.ExploreReply = null,
+    archive: ?[]const u8 = null,
+
+    fn clone(self: SavedReply, allocator: std.mem.Allocator) !graph.ExploreReply {
+        const full: graph.ExploreReply = .{ .text = self.text, .links = self.links };
+        if (self.overview == null and self.archive == null) return full.clone(allocator);
+        const visible = self.overview orelse full;
+        const record: graph.ExploreReply = if (self.overview != null) full else .{ .text = "" };
+        const extra = self.archive orelse "";
+        const separator = if (record.text.len != 0 and extra.len != 0) "\n\n" else "";
+        const text = try std.mem.concat(allocator, u8, &.{ visible.text, graph.ExploreReply.archive_boundary, record.text, separator, extra });
+        defer allocator.free(text);
+        const links = try allocator.alloc(graph.ExploreReply.Link, visible.links.len + record.links.len);
+        defer allocator.free(links);
+        for (visible.links, links[0..visible.links.len]) |link, *dest| {
+            if (link.end > visible.text.len) return error.InvalidExploreLink;
+            dest.* = link;
+        }
+        const offset = visible.text.len + graph.ExploreReply.archive_boundary.len;
+        for (record.links, links[visible.links.len..]) |link, *dest| {
+            if (link.start >= link.end or link.end > record.text.len) return error.InvalidExploreLink;
+            dest.* = .{ .start = offset + link.start, .end = offset + link.end, .url = link.url };
+        }
+        return (graph.ExploreReply{ .text = text, .links = links }).clone(allocator);
+    }
 };
 
 const SavedGraph = struct {
     version: u32,
     nextId: u64,
-    nodes: []const SavedNode,
+    nodes: []const SavedNode(SavedTurn),
 };
 
 pub const LoadedGraph = struct {
@@ -46,7 +100,7 @@ pub fn save(writer: *std.Io.Writer, nodes: []const *Node, nextId: u64) !void {
     try json.beginArray();
 
     for (nodes) |node| {
-        try json.write(SavedNode{
+        try json.write(SavedNode(graph.ExploreTurn){
             .id = node.id,
             .parent = if (node.parent) |parent| parent.id else null,
             .pos = node.pos,

@@ -259,14 +259,18 @@ fn processKeyPress(
                     agent_view.* = null;
                     mode.changeMode(currentMode, view.return_mode);
                 },
-                '\r' => if (agentState.submit(io, allocator, nodes.items)) {
+                '\r' => if (agentState.submit(io, allocator, nodes.items, sessions.research_mode)) {
                     save_needed.* = true;
+                },
+                0x05 => sessions.research_mode = switch (sessions.research_mode) { // Ctrl+E
+                    .expand => .research,
+                    .research => .expand,
                 },
                 0x10 => agentState.selectTurn(agentState.turn_index -| 1), // Ctrl+P
                 0x0e => agentState.selectTurn(@min(agentState.turn_index + 1, view.node.explore_turns.items.len -| 1)), // Ctrl+N
                 '\n', 0x0b, 0x04, 0x15 => { // Ctrl+J / Ctrl+K, with Ctrl+D / Ctrl+U as aliases.
                     const turn = agentState.selectedTurn() orelse return false;
-                    const reply_text = if (turn.reply) |reply| reply.text else turn.question;
+                    const reply_text = if (turn.reply) |reply| reply.visibleText() else turn.question;
                     const limit = try renderer.agentReplyLimit(ws, reply_text, view.return_mode == .graph);
                     const top = @min(agentState.reply_scroll, limit);
                     agentState.reply_scroll = if (key == '\n' or key == 0x04) @min(top + 1, limit) else top -| 1;
@@ -400,7 +404,8 @@ pub fn main(init: std.process.Init) !void {
             }
             frame.agent_question = state.question.items;
             frame.agent_model = if (state.config) |config| config.agent.model else |_| "";
-            frame.agent_message = if (reply) |result| result.text else if (state.message.len != 0) state.message else if (turn) |entry| entry.question else "";
+            frame.agent_mode = sessions.research_mode.label();
+            frame.agent_message = if (reply) |result| result.visibleText() else if (state.message.len != 0) state.message else if (turn) |entry| entry.question else "";
             frame.agent_reply_links = if (reply) |result| result.links else &.{};
             frame.agent_reply_scroll = state.reply_scroll;
             frame.agent_reply_revision = state.reply_revision;

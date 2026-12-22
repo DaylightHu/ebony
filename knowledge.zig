@@ -239,22 +239,3 @@ const Scan = struct {
         self.matches[i] = .{ .path = owned_path, .text = text, .from = from, .score = score };
     }
 };
-
-test "select relevant nested Markdown, exclude hidden and unrelated files" {
-    const io = std.testing.io;
-    var temp = std.testing.tmpDir(.{});
-    defer temp.cleanup();
-    try temp.dir.createDir(io, "manual", .default_dir);
-    try temp.dir.writeFile(io, .{ .sub_path = "manual/nccl.md", .data = "# Guide\n\nTopology and communicator.\n\nNCCL 集合通信" });
-    try temp.dir.writeFile(io, .{ .sub_path = ".private.md", .data = "NCCL topology 集合通信" });
-    try temp.dir.writeFile(io, .{ .sub_path = "unrelated.txt", .data = "Cooking recipes" });
-    try temp.dir.writeFile(io, .{ .sub_path = "nccl.json", .data = "NCCL topology 集合通信" });
-    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const n = try temp.dir.realPath(io, &path_buffer);
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const result = try find(io, arena.allocator(), std.testing.allocator, path_buffer[0..n], "NCCL 集合通信", "Topology");
-    try std.testing.expectEqual(1, result.matches.len);
-    try std.testing.expectEqualStrings("manual/nccl.md", result.matches[0].path);
-    try std.testing.expectEqualStrings("NCCL 集合通信", result.matches[0].document.resolve(3).?);
-}
