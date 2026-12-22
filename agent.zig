@@ -76,18 +76,6 @@ pub fn loadConfig(io: std.Io, arena: std.mem.Allocator, env: *const std.process.
 
 pub const Reply = graph.ExploreReply;
 
-pub const ResearchMode = enum {
-    expand,
-    research,
-
-    pub fn label(self: ResearchMode) []const u8 {
-        return switch (self) {
-            .expand => "Expand",
-            .research => "Research",
-        };
-    }
-};
-
 pub const State = struct {
     config: anyerror!Config,
     environ: *const std.process.Environ.Map,
@@ -109,7 +97,6 @@ pub const State = struct {
         io: std.Io,
         allocator: std.mem.Allocator,
         nodes: []const *graph.Node,
-        mode: ResearchMode,
     ) bool {
         const question = std.mem.trim(u8, self.question.items, " \t\r\n");
         if (question.len == 0 or self.pending != null) return false;
@@ -137,7 +124,7 @@ pub const State = struct {
             return false;
         };
         self.finished.reset();
-        const future = io.concurrent(explore, .{ io, allocator, config, self.environ, mode, task.context, task.history, &self.finished }) catch |err| {
+        const future = io.concurrent(explore, .{ io, allocator, config, self.environ, task.context, task.history, &self.finished }) catch |err| {
             allocator.free(saved_question);
             task.arena.deinit();
             self.message = @errorName(err);
@@ -147,10 +134,7 @@ pub const State = struct {
         self.turn_index = self.node.explore_turns.items.len - 1;
         self.pending = .{ .future = future, .snapshot = task, .turn_index = self.turn_index };
         self.reply_scroll = 0;
-        self.message = switch (mode) {
-            .expand => "Expanding…",
-            .research => "Researching…",
-        };
+        self.message = "Expanding…";
         self.question.clearRetainingCapacity();
         return true;
     }
@@ -211,7 +195,6 @@ pub const Sessions = struct {
     config: anyerror!Config,
     environ: *const std.process.Environ.Map,
     by_node: std.AutoHashMapUnmanaged(u64, *State) = .empty,
-    research_mode: ResearchMode = .research,
 
     pub fn open(self: *Sessions, allocator: std.mem.Allocator, node: *graph.Node) !*State {
         if (self.by_node.get(node.id)) |state| return state;
@@ -387,16 +370,6 @@ const expand_prompt =
     \\For example, when findings and branches already exist:
     \\{"report":{"outline":[2,1],"progress":{"status":"answered","text":"what the research supports",
     \\ "findings":[1]},"readings":[{"branch":2,"finding":1,"source":1,"read_for":"what to look for"}]}}
-;
-
-const research_prompt =
-    \\Mode: Research the user's concrete question in the current Ebony node.
-    \\Use the note, ancestor context and the user's own words to find the missing
-    \\step in their understanding. In the plan and queries, focus on the point that
-    \\needs explaining or verifying. Trace the relevant mechanism, design reason or
-    \\implementation far enough to answer the question. Compare sources and use a small
-    \\example when it clarifies the answer. Prefer the current node for readings that
-    \\explain it. Suggest a follow-up branch only if it helps resolve this question.
 ;
 
 const compact_prompt =
@@ -619,7 +592,6 @@ const RecordResult = struct {
 const RequiredAction = enum { plan, discover, report };
 const Repair = struct { previous_reply: []const u8, problem: ExploreProblem, report_only: bool };
 const ResearchState = struct {
-    mode: ResearchMode,
     draft: ?ExplorePlan = null,
     revisions: std.ArrayList(ExploreRevision) = .empty,
     findings: std.ArrayList(ResearchFinding) = .empty,
@@ -1047,7 +1019,6 @@ fn explore(
     allocator: std.mem.Allocator,
     config: Config,
     environ: *const std.process.Environ.Map,
-    mode: ResearchMode,
     context: []const u8,
     history: []const HistoryNode,
     finished: *std.Io.Event,
@@ -1074,10 +1045,7 @@ fn explore(
     const system_prompt = try std.mem.concat(temp, u8, &.{
         explore_prompt,
         "\n",
-        switch (mode) {
-            .expand => expand_prompt,
-            .research => research_prompt,
-        },
+        expand_prompt,
         "\n" ++ compact_prompt,
         if (local_enabled) "\n" ++ local_prompt else "",
     });
@@ -1133,7 +1101,7 @@ fn explore(
     const SearchResponse = struct {
         results: []const SearchCandidate,
     };
-    var state: ResearchState = .{ .mode = mode };
+    var state: ResearchState = .{};
     var sources: std.ArrayList(Source) = .empty;
     if (config.knowledge.directory) |directory| {
         const Task = struct { question: []const u8, node: []const u8 };
@@ -1156,17 +1124,13 @@ fn explore(
     var last_round: usize = 0;
     defer if (config.agent.trace) {
         const revision = if (completed_report) |report| report.revision else null;
-        const plan = if (revision) |result| result.plan else state.draft;
         traceEvent(io, .{
             .event = "explore_result",
             .round = last_round,
             .status = if (completed_report != null) "report" else "ended_without_report",
-            .mode = mode,
+            .mode = "expand",
             .revised = revision != null or state.revisions.items.len != 0,
-            .branches = if (completed_report) |report|
-                if (report.outline) |outline| outline.len else plan.?.branches.len
-            else
-                0,
+            .branches = if (completed_report) |report| report.outline.?.len else 0,
             .findings = state.findings.items.len,
             .readings = if (completed_report) |r| r.readings.len else 0,
             .local_sources = local_sources,
@@ -1693,13 +1657,11 @@ fn validateReport(report: ExploreReport, state: *const ResearchState) ?ExplorePr
             return .{ .code = "missing_findings", .field = "report.revision.findings", .reason = "Cite accepted findings or omit the final revision." };
         plan = revision.plan;
     }
-    if (report.outline) |outline| {
-        for (outline, 0..) |id, i| {
-            if (id == 0 or id > plan.branches.len or std.mem.findScalar(usize, outline[0..i], id) != null)
-                return .{ .code = "invalid_outline_branch", .field = "report.outline", .index = i + 1, .branch = id, .reason = "Use distinct one-based IDs from the final plan, in reading order." };
-        }
-    } else if (state.mode == .expand) {
+    const outline = report.outline orelse
         return .{ .code = "missing_outline", .field = "report.outline", .reason = "Choose and order the final branch IDs. Give an empty array if no child topics are warranted." };
+    for (outline, 0..) |id, i| {
+        if (id == 0 or id > plan.branches.len or std.mem.findScalar(usize, outline[0..i], id) != null)
+            return .{ .code = "invalid_outline_branch", .field = "report.outline", .index = i + 1, .branch = id, .reason = "Use distinct one-based IDs from the final plan, in reading order." };
     }
     if (report.example) |example| {
         if (!isParagraph(example.text)) return .{ .code = "invalid_text", .field = "example.text", .reason = "Keep the example in a single paragraph." };
@@ -1718,10 +1680,8 @@ fn validateReport(report: ExploreReport, state: *const ResearchState) ?ExplorePr
         if (reading.branch) |branch| {
             if (branch == 0 or branch > plan.branches.len)
                 return .{ .code = "unknown_branch", .field = "readings.branch", .index = i, .branch = branch, .reason = "Use a branch in the final plan or omit branch for the current node." };
-            if (report.outline) |outline| {
-                if (std.mem.findScalar(usize, outline, branch) == null)
-                    return .{ .code = "unselected_branch", .field = "readings.branch", .index = i, .branch = branch, .reason = "Keep readings for selected branches and the current question." };
-            }
+            if (std.mem.findScalar(usize, outline, branch) == null)
+                return .{ .code = "unselected_branch", .field = "readings.branch", .index = i, .branch = branch, .reason = "Keep readings for selected branches and the current question." };
         }
         if (reading.finding == 0 or reading.finding > findings.len)
             return .{ .code = "unknown_finding", .field = "readings.finding", .index = i, .finding_id = reading.finding, .reason = "Use a previously accepted finding ID." };
@@ -1734,8 +1694,7 @@ fn validateReport(report: ExploreReport, state: *const ResearchState) ?ExplorePr
     const progress = report.progress orelse return .{ .code = "missing_progress", .field = "report.progress", .reason = "Say what this answers, what to pursue, or what evidence is still missing." };
     if (!isParagraph(progress.text))
         return .{ .code = "invalid_text", .field = "report.progress.text", .reason = "Describe the outcome in one paragraph." };
-    const branch_count = if (report.outline) |outline| outline.len else plan.branches.len;
-    if (progress.status == .follow_up and branch_count == 0)
+    if (progress.status == .follow_up and outline.len == 0)
         return .{ .code = "missing_branch", .field = "report.progress.status", .reason = "A follow-up needs a question in the final plan. Use open for an unresolved evidence gap." };
     if (plan.needs_sources and progress.status == .answered and progress.findings.len == 0)
             return .{ .code = "missing_findings", .field = "report.progress.findings", .reason = "Cite evidence for the answer or leave the question open." };
@@ -1851,14 +1810,15 @@ fn renderExplore(
         .report => return error.MissingResearchPlan,
     };
     const plan = if (report.revision) |revision| revision.plan else draft;
-    var research_order: std.ArrayList(usize) = .empty;
-    defer research_order.deinit(allocator);
-    const order = report.outline orelse order: {
-        if (plan.start_here) |id| try research_order.append(allocator, id);
+    var draft_order: std.ArrayList(usize) = .empty;
+    defer draft_order.deinit(allocator);
+    const order = if (outcome == .report) report.outline.? else order: {
+        // Preserve the suggested starting point when archiving a failed run.
+        if (plan.start_here) |id| try draft_order.append(allocator, id);
         for (1..plan.branches.len + 1) |id| {
-            if (id != plan.start_here) try research_order.append(allocator, id);
+            if (id != plan.start_here) try draft_order.append(allocator, id);
         }
-        break :order research_order.items;
+        break :order draft_order.items;
     };
 
     var out: std.Io.Writer.Allocating = .init(allocator);
@@ -1869,7 +1829,7 @@ fn renderExplore(
         links.deinit(allocator);
     }
     switch (outcome) {
-        .report => try writeOverview(allocator, &out, &links, state.mode, plan, order, report, sources, source_stop),
+        .report => try writeOverview(allocator, &out, &links, plan, order, report, sources, source_stop),
         .failure => |message| try out.writer.writeAll(message),
     }
     try out.writer.writeAll(Reply.archive_boundary);
@@ -1884,7 +1844,6 @@ fn writeOverview(
     allocator: std.mem.Allocator,
     out: *std.Io.Writer.Allocating,
     links: *std.ArrayList(Reply.Link),
-    mode: ResearchMode,
     plan: ExplorePlan,
     order: []const usize,
     report: ExploreReport,
@@ -1898,12 +1857,10 @@ fn writeOverview(
     } else false;
     const show_current = current_has_readings or (order.len == 0 and progress.status == .answered);
     const current_title = if (current_has_readings) plan.question else progress.text;
-    const current_first = show_current and mode == .research;
-    if (current_first) try writeTopic(allocator, out, links, 1, null, current_title, report, sources);
     for (order, 1..) |id, number| {
-        try writeTopic(allocator, out, links, number + @intFromBool(current_first), id, plan.branches[id - 1].title, report, sources);
+        try writeTopic(allocator, out, links, number, id, plan.branches[id - 1].title, report, sources);
     }
-    if (show_current and !current_first)
+    if (show_current)
         try writeTopic(allocator, out, links, order.len + 1, null, current_title, report, sources);
 
     if (progress.status == .open) {
