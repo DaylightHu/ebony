@@ -175,7 +175,6 @@ pub const Frame = struct {
     agent_question: []const u8 = "",
     agent_help: []const u8 = "",
     agent_model: []const u8 = "",
-    agent_mode: []const u8 = "",
     agent_message: []const u8 = "",
     agent_reply_links: []const ReplyLink = &.{},
     agent_reply_scroll: usize = 0,
@@ -759,7 +758,7 @@ fn drawAgentPane(target: TextFrame, ws: std.posix.winsize, pane_col: i64, frame:
 
         const separator = " · ";
         const label_space: usize = @intCast(box.right - box.left - 3);
-        const mode_label = try text.clipColumns(frame.agent_mode, 0, label_space);
+        const mode_label = try text.clipColumns("Expand", 0, label_space);
         const mode_width = try text.displayWidth(mode_label.content);
         const separator_width = if (mode_width > 0) try text.displayWidth(separator) else 0;
         const model = try text.clipColumns(frame.agent_model, 0, label_space -| (mode_width + separator_width));
