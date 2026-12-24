@@ -3,78 +3,46 @@ const evidence = @import("evidence.zig");
 const knowledge = @import("knowledge.zig");
 const graph = @import("graph.zig");
 
-const Provider = struct {
-    api_key: []const u8 = "",
-    base_url: ?[]const u8 = null,
-};
+const network = @import("agent_network.zig");
+const chat_mode = @import("chat.zig");
+const chat_history = @import("chat_history.zig");
 
-const ProviderConnection = struct {
-    base: []const u8,
-    bearer: []const u8,
-
-    fn init(allocator: std.mem.Allocator, config: Config, id: []const u8) !ProviderConnection {
-        const provider = config.providers.map.get(id) orelse return error.MissingProviderConfig;
-        if (provider.api_key.len == 0) return error.MissingApiKey;
-        for (provider.api_key) |byte| {
-            if (byte < 0x21 or byte > 0x7e) return error.InvalidApiKey;
-        }
-
-        const base_url = provider.base_url orelse if (std.mem.eql(u8, id, "deepseek"))
-            "https://api.deepseek.com"
-        else
-            return error.MissingBaseUrl;
-        const base = std.mem.trimEnd(u8, base_url, "/");
-        const uri = try std.Uri.parse(base);
-        const host = try (uri.host orelse return error.InvalidBaseUrl).toRawMaybeAlloc(allocator);
-        if (uri.user != null or uri.password != null or uri.query != null or uri.fragment != null) return error.InvalidBaseUrl;
-        if (!std.mem.eql(u8, uri.scheme, "https") and
-            !(std.mem.eql(u8, uri.scheme, "http") and std.mem.eql(u8, host, "127.0.0.1"))) return error.InvalidBaseUrl;
-        return .{ .base = base, .bearer = try std.fmt.allocPrint(allocator, "Bearer {s}", .{provider.api_key}) };
-    }
-};
-
-const FetchProvider = enum { deepseek, lightpanda };
-
-pub const Config = struct {
-    agent: struct {
-        level: u8 = 0,
-        model: []const u8 = "",
-        models: []const []const u8 = &.{},
-        max_output_tokens: u32 = default_max_output_tokens,
-        model_output_limits: std.json.ArrayHashMap(u32) = .{},
-        trace: bool = false,
-    } = .{},
-    knowledge: knowledge.Config = .{},
-    websearch: struct {
-        provider: ?[]const u8 = null,
-    } = .{},
-    webfetch: struct {
-        provider: FetchProvider = .deepseek,
-        executable: []const u8 = "lightpanda",
-    } = .{},
-    providers: std.json.ArrayHashMap(Provider) = .{},
-};
-
-pub fn loadConfig(io: std.Io, arena: std.mem.Allocator, env: *const std.process.Environ.Map) !Config {
-    const xdg = env.get("XDG_CONFIG_HOME") orelse "";
-    const config_dir = if (std.Io.Dir.path.isAbsolute(xdg)) xdg else blk: {
-        const home = env.get("HOME") orelse return .{};
-        if (!std.Io.Dir.path.isAbsolute(home)) return .{};
-        break :blk try std.Io.Dir.path.join(arena, &.{ home, ".config" });
-    };
-    const config_path = try std.Io.Dir.path.join(arena, &.{ config_dir, "ebony", "config.json" });
-    const json = std.Io.Dir.cwd().readFileAlloc(io, config_path, arena, .limited(64 * 1024)) catch |err| switch (err) {
-        error.FileNotFound => return .{},
-        else => return err,
-    };
-    var config = try std.json.parseFromSliceLeaky(Config, arena, json, .{ .ignore_unknown_fields = true });
-    if (config.agent.model.len == 0 and config.agent.models.len > 0) {
-        config.agent.model = config.agent.models[0];
-    }
-    return config;
-}
+pub const Config = network.Config;
+pub const loadConfig = network.loadConfig;
+const ProviderConnection = network.ProviderConnection;
+const FetchBackend = network.FetchBackend;
+const FetchTrace = network.FetchTrace;
+const toolUri = network.toolUri;
+const postJson = network.postJson;
+const traceEvent = network.traceEvent;
+const utf8Prefix = network.utf8Prefix;
+const isMissingPage = network.isMissingPage;
 
 pub const Reply = graph.ExploreReply;
+
+pub const PanelMode = enum {
+    expand,
+    chat,
+
+    pub fn label(self: PanelMode) []const u8 {
+        return switch (self) {
+            .expand => "Expand",
+            .chat => "Chat",
+        };
+    }
+};
+
+pub const Changes = struct {
+    expand: bool = false,
+    chat: bool = false,
+
+    pub fn mark(self: *Changes, mode: PanelMode) void {
+        switch (mode) {
+            .expand => self.expand = true,
+            .chat => self.chat = true,
+        }
+    }
+};
 
 pub const State = struct {
     config: anyerror!Config,
@@ -82,6 +50,8 @@ pub const State = struct {
     question: std.ArrayList(u8) = .empty,
     message: []const u8 = "",
     node: *graph.Node,
+    mode: PanelMode,
+    turns: *std.ArrayList(graph.ExploreTurn),
     turn_index: usize = 0,
     pending: ?struct {
         future: std.Io.Future(anyerror!Reply),
@@ -108,7 +78,14 @@ pub const State = struct {
             self.message = if (config.agent.level == 0) "Agent is off (level 0)" else "Only Agent level 1 is available";
             return false;
         }
-        var task = snapshot(allocator, question, self.node, nodes) catch |err| {
+        if (self.mode == .chat and question.len > 64 * 1024) {
+            self.message = "Chat message is too long.";
+            return false;
+        }
+        var task = switch (self.mode) {
+            .expand => snapshot(allocator, question, self.node, nodes),
+            .chat => snapshotChat(allocator, question, self.node, self.turns.items),
+        } catch |err| {
             self.message = @errorName(err);
             return false;
         };
@@ -117,30 +94,33 @@ pub const State = struct {
             self.message = @errorName(err);
             return false;
         };
-        self.node.explore_turns.ensureUnusedCapacity(allocator, 1) catch |err| {
+        self.turns.ensureUnusedCapacity(allocator, 1) catch |err| {
             allocator.free(saved_question);
             task.arena.deinit();
             self.message = @errorName(err);
             return false;
         };
         self.finished.reset();
-        const future = io.concurrent(explore, .{ io, allocator, config, self.environ, task.context, task.history, &self.finished }) catch |err| {
+        const future = switch (self.mode) {
+            .expand => io.concurrent(explore, .{ io, allocator, config, self.environ, task.context, task.history, &self.finished }),
+            .chat => io.concurrent(chat_mode.run, .{ io, allocator, config, self.environ, task.context, &self.finished }),
+        } catch |err| {
             allocator.free(saved_question);
             task.arena.deinit();
             self.message = @errorName(err);
             return false;
         };
-        self.node.explore_turns.appendAssumeCapacity(.{ .question = saved_question });
-        self.turn_index = self.node.explore_turns.items.len - 1;
+        self.turns.appendAssumeCapacity(.{ .question = saved_question });
+        self.turn_index = self.turns.items.len - 1;
         self.pending = .{ .future = future, .snapshot = task, .turn_index = self.turn_index };
         self.reply_scroll = 0;
-        self.message = "Expanding…";
+        self.message = if (self.mode == .expand) "Expanding…" else "Thinking…";
         self.question.clearRetainingCapacity();
         return true;
     }
 
     pub fn selectedTurn(self: *const State) ?graph.ExploreTurn {
-        const turns = self.node.explore_turns.items;
+        const turns = self.turns.items;
         if (turns.len == 0) return null;
         return turns[self.turn_index];
     }
@@ -164,7 +144,7 @@ pub const State = struct {
         if (!self.finished.isSet()) return false;
         const result = pending.future.await(io);
         pending.snapshot.arena.deinit();
-        const turn = &self.node.explore_turns.items[pending.turn_index];
+        const turn = &self.turns.items[pending.turn_index];
         self.pending = null;
         self.reply_revision +%= 1;
         if (result) |reply| {
@@ -172,6 +152,10 @@ pub const State = struct {
             self.message = "";
         } else |err| {
             const message = @errorName(err);
+            if (self.mode == .chat) {
+                self.message = message;
+                return true;
+            }
             const message_copy = allocator.dupe(u8, message) catch {
                 self.message = message;
                 return true;
@@ -194,37 +178,51 @@ pub const State = struct {
 pub const Sessions = struct {
     config: anyerror!Config,
     environ: *const std.process.Environ.Map,
-    by_node: std.AutoHashMapUnmanaged(u64, *State) = .empty,
+    chats: anyerror!chat_history.Store = .{},
+    by_node: std.AutoHashMapUnmanaged(Key, *State) = .empty,
 
-    pub fn open(self: *Sessions, allocator: std.mem.Allocator, node: *graph.Node) !*State {
-        if (self.by_node.get(node.id)) |state| return state;
+    const Key = struct { node: u64, mode: PanelMode };
 
-        // An in-flight Explore holds a pointer to State.finished.
+    pub fn open(self: *Sessions, allocator: std.mem.Allocator, node: *graph.Node, mode: PanelMode) !*State {
+        const key: Key = .{ .node = node.id, .mode = mode };
+        if (self.by_node.get(key)) |state| return state;
+        const turns = switch (mode) {
+            .expand => &node.explore_turns,
+            .chat => if (self.chats) |*chats| try chats.open(allocator, node.id) else |err| return err,
+        };
+
+        // An in-flight request holds a pointer to State.finished.
         const state = try allocator.create(State);
         errdefer allocator.destroy(state);
         state.* = .{
             .config = self.config,
             .environ = self.environ,
             .node = node,
-            .turn_index = node.explore_turns.items.len -| 1,
+            .mode = mode,
+            .turns = turns,
+            .turn_index = turns.items.len -| 1,
         };
-        try self.by_node.put(allocator, node.id, state);
+        try self.by_node.put(allocator, key, state);
         return state;
     }
 
     pub fn isRunning(self: *const Sessions, node_id: u64) bool {
-        const state = self.by_node.get(node_id) orelse return false;
-        return state.pending != null;
+        for ([_]PanelMode{ .expand, .chat }) |mode| {
+            if (self.by_node.get(.{ .node = node_id, .mode = mode })) |state| {
+                if (state.pending != null) return true;
+            }
+        }
+        return false;
     }
 
-    pub fn poll(self: *Sessions, io: std.Io, allocator: std.mem.Allocator, visible: ?*State, save_needed: *bool) bool {
+    pub fn poll(self: *Sessions, io: std.Io, allocator: std.mem.Allocator, visible: ?*State, changes: *Changes) bool {
         var visible_updated = false;
         var states = self.by_node.valueIterator();
         while (states.next()) |entry| {
             const state = entry.*;
             // The graph shows the running status of all sessions.
             if (state.poll(io, allocator)) {
-                save_needed.* = true;
+                changes.mark(state.mode);
                 if (visible == null or state == visible) visible_updated = true;
             }
         }
@@ -232,9 +230,11 @@ pub const Sessions = struct {
     }
 
     pub fn remove(self: *Sessions, io: std.Io, allocator: std.mem.Allocator, node_id: u64) void {
-        const entry = self.by_node.fetchRemove(node_id) orelse return;
-        entry.value.deinit(io, allocator);
-        allocator.destroy(entry.value);
+        for ([_]PanelMode{ .expand, .chat }) |mode| {
+            const entry = self.by_node.fetchRemove(.{ .node = node_id, .mode = mode }) orelse continue;
+            entry.value.deinit(io, allocator);
+            allocator.destroy(entry.value);
+        }
     }
 
     pub fn deinit(self: *Sessions, io: std.Io, allocator: std.mem.Allocator) void {
@@ -244,6 +244,7 @@ pub const Sessions = struct {
             allocator.destroy(entry.*);
         }
         self.by_node.deinit(allocator);
+        if (self.chats) |*chats| chats.deinit(allocator) else |_| {}
     }
 };
 
@@ -255,7 +256,6 @@ const max_sources = max_fetches + knowledge.max_matches;
 const max_active_sources = 2;
 const max_source_bytes = 8 * 1024;
 const max_context_bytes = 8 * 1024;
-const default_max_output_tokens = 32_000;
 const max_inspects = 8;
 const max_record_actions = 8;
 const max_recalls = 6;
@@ -938,6 +938,32 @@ fn snapshot(
     return .{ .arena = arena, .context = context, .history = history.items };
 }
 
+fn snapshotChat(
+    allocator: std.mem.Allocator,
+    question: []const u8,
+    node: *const graph.Node,
+    turns: []const graph.ExploreTurn,
+) !Snapshot {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const temp = arena.allocator();
+    var ancestors: [4][]const u8 = undefined;
+    var count: usize = 0;
+    var parent = node.parent;
+    while (parent != null and count < ancestors.len) : (count += 1) {
+        const ancestor = parent.?;
+        ancestors[count] = utf8Prefix(ancestor.description.items, 1024);
+        parent = ancestor.parent;
+    }
+    const context = try std.json.Stringify.valueAlloc(temp, chat_mode.Context{
+        .question = question,
+        .note = utf8Prefix(node.description.items, max_context_bytes),
+        .ancestors = ancestors[0..count],
+        .turns = turns,
+    }, .{});
+    return .{ .arena = arena, .context = context, .history = &.{} };
+}
+
 fn compactResearch(arena: std.mem.Allocator, research: []const ResearchTurn) ![]const ResearchTurn {
     const turns = try arena.dupe(ResearchTurn, research);
     for (turns) |*turn| {
@@ -1379,240 +1405,6 @@ fn explore(
         }
     }
     return renderExplore(allocator, &state, .{ .failure = "Research reached its turn limit without a valid result." }, sources.items, candidates.items, null);
-}
-
-fn toolUri(allocator: std.mem.Allocator, connection: ProviderConnection, tool: []const u8) !std.Uri {
-    const version = if (std.mem.endsWith(u8, connection.base, "/v1")) "" else "/v1";
-    return std.Uri.parse(try std.fmt.allocPrint(allocator, "{s}{s}/tools/{s}", .{ connection.base, version, tool }));
-}
-
-const FetchedPage = struct {
-    title: []const u8 = "",
-    content: []const u8,
-};
-
-const FetchTrace = struct {
-    http_status: ?u16 = null,
-    resolved_url: ?[]const u8 = null,
-    content_type: ?[]const u8 = null,
-    exit_code: ?u8 = null,
-    error_message: ?[]const u8 = null,
-    stderr: ?[]const u8 = null,
-};
-
-const FetchBackend = union(FetchProvider) {
-    deepseek: struct { uri: std.Uri, bearer: []const u8 },
-    lightpanda: Lightpanda,
-
-    fn init(allocator: std.mem.Allocator, config: Config, environ: *const std.process.Environ.Map) !FetchBackend {
-        switch (config.webfetch.provider) {
-            .deepseek => {
-                const connection = try ProviderConnection.init(allocator, config, "deepseek");
-                return .{ .deepseek = .{ .uri = try toolUri(allocator, connection, "fetch"), .bearer = connection.bearer } };
-            },
-            .lightpanda => {
-                const executable = config.webfetch.executable;
-                if (executable.len == 0 or std.mem.findScalar(u8, executable, 0) != null)
-                    return error.InvalidLightpandaExecutable;
-                var child_environ: std.process.Environ.Map = .init(allocator);
-                // Preserve network settings without passing unrelated environment variables to the browser.
-                for ([_][]const u8{
-                    "PATH",         "http_proxy",     "https_proxy", "all_proxy", "no_proxy",
-                    "HTTP_PROXY",   "HTTPS_PROXY",    "ALL_PROXY",   "NO_PROXY",  "SSL_CERT_FILE",
-                    "SSL_CERT_DIR", "CURL_CA_BUNDLE",
-                }) |key| {
-                    if (environ.get(key)) |value| try child_environ.put(key, value);
-                }
-                try child_environ.put("LIGHTPANDA_DISABLE_TELEMETRY", "true");
-                return .{ .lightpanda = .{ .executable = executable, .environ = child_environ } };
-            },
-        }
-    }
-
-    fn read(
-        backend: FetchBackend,
-        allocator: std.mem.Allocator,
-        client: *std.http.Client,
-        url: []const u8,
-        response_buffer: []u8,
-        trace: *FetchTrace,
-    ) !FetchedPage {
-        switch (backend) {
-            .deepseek => |connection| {
-                const payload = try std.json.Stringify.valueAlloc(allocator, .{ .url = url }, .{});
-                var response: HttpResponse = .{};
-                const body = postJson(client, connection.uri, connection.bearer, payload, response_buffer, &response) catch |err| {
-                    if (response.status) |status| trace.http_status = @backingInt(status);
-                    const ApiError = struct { @"error": ?struct { message: ?[]const u8 = null } = null };
-                    const api_error = std.json.parseFromSliceLeaky(ApiError, allocator, response.error_body, .{
-                        .ignore_unknown_fields = true,
-                        .allocate = .alloc_always,
-                    }) catch ApiError{};
-                    if (api_error.@"error") |detail| trace.error_message = detail.message;
-                    return err;
-                };
-                if (response.status) |status| trace.http_status = @backingInt(status);
-                return std.json.parseFromSliceLeaky(FetchedPage, allocator, body, .{
-                    .ignore_unknown_fields = true,
-                    .allocate = .alloc_always,
-                }) catch |err| switch (err) {
-                    error.OutOfMemory => error.OutOfMemory,
-                    else => error.InvalidFetchResponse,
-                };
-            },
-            .lightpanda => |browser| return readLightpanda(allocator, client.allocator, client.io, browser, url, trace),
-        }
-    }
-};
-
-const Lightpanda = struct {
-    executable: []const u8,
-    environ: std.process.Environ.Map,
-};
-
-fn readLightpanda(
-    allocator: std.mem.Allocator,
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    browser: Lightpanda,
-    url: []const u8,
-    trace: *FetchTrace,
-) !FetchedPage {
-    const output = std.process.run(gpa, io, .{
-        .argv = &.{
-            browser.executable,     "fetch",
-            "--obey-robots",        "--block-private-networks",
-            "--dump",               "markdown",
-            "--strip-mode",         "clutter",
-            "--fail-on-http-error", "--json",
-            "--dump-max-bytes",     "262144",
-            url,
-        },
-        .environ_map = &browser.environ,
-        .stdout_limit = .limited(2 * 1024 * 1024),
-        .stderr_limit = .limited(64 * 1024),
-        .timeout = (std.Io.Timeout{ .duration = .{ .clock = .awake, .raw = .fromSeconds(20) } }).toDeadline(io),
-    }) catch |err| switch (err) {
-        error.FileNotFound => return error.LightpandaNotFound,
-        error.Timeout => return error.LightpandaTimedOut,
-        else => return err,
-    };
-    defer gpa.free(output.stdout);
-    defer gpa.free(output.stderr);
-
-    if (output.stderr.len != 0) {
-        const preview = utf8Prefix(output.stderr, 4096);
-        if (std.unicode.utf8ValidateSlice(preview)) trace.stderr = try allocator.dupe(u8, preview);
-    }
-    const exit_code = switch (output.term) {
-        .exited => |code| code,
-        else => return error.LightpandaTerminated,
-    };
-    trace.exit_code = exit_code;
-
-    const Response = struct {
-        title: ?[]const u8 = null,
-        content: ?[]const u8 = null,
-        url: ?[]const u8 = null,
-        http_status: ?u16 = null,
-        headers: []const struct { name: []const u8, value: []const u8 } = &.{},
-        @"error": ?[]const u8 = null,
-        terminated: bool = false,
-        bot_challenge: ?std.json.Value = null,
-    };
-    const page = std.json.parseFromSliceLeaky(Response, allocator, output.stdout, .{
-        .ignore_unknown_fields = true,
-        .allocate = .alloc_always,
-    }) catch |err| {
-        if (err == error.OutOfMemory) return err;
-        return if (exit_code != 0) error.LightpandaFailed else error.InvalidFetchResponse;
-    };
-    // Lightpanda reports 0 when navigation did not get an HTTP response.
-    trace.http_status = if (page.http_status == 0) null else page.http_status;
-    trace.resolved_url = page.url;
-    trace.error_message = page.@"error";
-    for (page.headers) |header| {
-        if (std.ascii.eqlIgnoreCase(header.name, "content-type")) {
-            trace.content_type = header.value;
-            break;
-        }
-    }
-    if (trace.http_status) |status| {
-        if (status >= 400) return error.FetchHttpError;
-    }
-    if (exit_code != 0 or page.@"error" != null or page.terminated) return error.LightpandaFailed;
-    if (page.bot_challenge != null) return error.LightpandaPageBlocked;
-    const status = trace.http_status orelse return error.InvalidFetchResponse;
-    if (status < 200 or status >= 300) return error.FetchHttpError;
-    return .{ .title = page.title orelse "", .content = page.content orelse "" };
-}
-
-fn traceEvent(io: std.Io, event: anytype) void {
-    var buffer: [4096]u8 = undefined;
-    const stderr = io.lockStderr(&buffer, null) catch return;
-    defer io.unlockStderr();
-    const writer = &stderr.file_writer.interface;
-    std.json.Stringify.value(event, .{}, writer) catch return;
-    writer.writeByte('\n') catch return;
-    writer.flush() catch {};
-}
-
-const HttpResponse = struct {
-    status: ?std.http.Status = null,
-    error_body: []const u8 = "",
-};
-
-fn postJson(
-    client: *std.http.Client,
-    uri: std.Uri,
-    bearer: []const u8,
-    payload: []const u8,
-    response_buffer: []u8,
-    trace_response: ?*HttpResponse,
-) ![]const u8 {
-    var body = std.Io.Writer.fixed(response_buffer);
-    const response = try client.fetch(.{
-        .location = .{ .uri = uri },
-        .payload = payload,
-        .redirect_behavior = .unhandled,
-        .keep_alive = false,
-        .headers = .{
-            .authorization = .{ .override = bearer },
-            .content_type = .{ .override = "application/json" },
-        },
-        .response_writer = &body,
-    });
-    if (trace_response) |metadata| {
-        metadata.status = response.status;
-        if (response.status != .ok) metadata.error_body = body.buffered();
-    }
-    switch (response.status) {
-        .ok => return body.buffered(),
-        .unauthorized => return error.ApiKeyRejected,
-        .forbidden => return error.ApiAccessDenied,
-        .payment_required => return error.InsufficientApiBalance,
-        .not_found => return error.ApiEndpointNotFound,
-        .request_timeout, .gateway_timeout => return error.ApiRequestTimedOut,
-        .too_many_requests => return error.ApiRateLimited,
-        else => return error.ApiRequestFailed,
-    }
-}
-
-fn isMissingPage(title: []const u8, content: []const u8) bool {
-    const first_line = std.mem.sliceTo(content, '\n');
-    for ([_][]const u8{ title, first_line }) |line| {
-        const heading = std.mem.trim(u8, line, " #\t\r\n");
-        for ([_][]const u8{ "404", "404 Not Found", "Page Not Found", "404 - Page Not Found" }) |missing| {
-            if (std.ascii.eqlIgnoreCase(heading, missing)) return true;
-        }
-    }
-    return false;
-}
-
-fn utf8Prefix(bytes: []const u8, limit: usize) []const u8 {
-    var end = @min(bytes.len, limit);
-    while (end < bytes.len and end > 0 and (bytes[end] & 0xc0) == 0x80) end -= 1;
-    return bytes[0..end];
 }
 
 fn isParagraph(value: []const u8) bool {

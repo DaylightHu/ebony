@@ -26,6 +26,8 @@ pub const Result = struct {
     limited: bool,
 };
 
+const FileKinds = enum { notes, sources };
+
 const Terms = struct {
     buffer: [max_terms][]const u8 = undefined,
     len: usize = 0,
@@ -82,6 +84,28 @@ pub fn find(
     question: []const u8,
     title: []const u8,
 ) !Result {
+    return findFiles(io, arena, allocator, directory, question, title, .notes);
+}
+
+pub fn findSources(
+    io: std.Io,
+    arena: std.mem.Allocator,
+    allocator: std.mem.Allocator,
+    directory: []const u8,
+    query: []const u8,
+) !Result {
+    return findFiles(io, arena, allocator, directory, query, "", .sources);
+}
+
+fn findFiles(
+    io: std.Io,
+    arena: std.mem.Allocator,
+    allocator: std.mem.Allocator,
+    directory: []const u8,
+    question: []const u8,
+    title: []const u8,
+    kinds: FileKinds,
+) !Result {
     if (!std.Io.Dir.path.isAbsolute(directory)) return error.KnowledgeDirectoryMustBeAbsolute;
     var terms: Terms = .{};
     terms.collect(title);
@@ -89,7 +113,7 @@ pub fn find(
     const root = try std.Io.Dir.openDirAbsolute(io, directory, .{ .iterate = true, .follow_symlinks = false });
     defer root.close(io);
     const matches = try arena.alloc(Match, max_matches);
-    var scan: Scan = .{ .io = io, .allocator = allocator, .terms = &terms };
+    var scan: Scan = .{ .io = io, .allocator = allocator, .terms = &terms, .kinds = kinds };
     defer for (scan.matches[0..scan.len]) |entry| entry.deinit(allocator);
     if (terms.len != 0) try scan.visit(root, "", 0);
     for (scan.matches[0..scan.len], matches[0..scan.len]) |ranked, *match| {
@@ -101,6 +125,55 @@ pub fn find(
         };
     }
     return .{ .matches = matches[0..scan.len], .limited = scan.limited };
+}
+
+fn supportedFile(name: []const u8, kinds: FileKinds) bool {
+    const extension = std.Io.Dir.path.extension(name);
+    if (std.ascii.eqlIgnoreCase(extension, ".md") or std.ascii.eqlIgnoreCase(extension, ".txt")) return true;
+    if (kinds == .notes) return false;
+    for ([_][]const u8{
+        ".rst", ".adoc", ".zig", ".c", ".h", ".cpp", ".hpp", ".cc", ".cu", ".cuh",
+        ".py", ".rs", ".go", ".js", ".ts", ".jsx", ".tsx", ".java", ".kt", ".swift",
+    }) |allowed| {
+        if (std.ascii.eqlIgnoreCase(extension, allowed)) return true;
+    }
+    return false;
+}
+
+fn allowedName(name: []const u8) bool {
+    if (name.len == 0 or name[0] == '.' or !std.unicode.utf8ValidateSlice(name)) return false;
+    for (name) |byte| {
+        if (byte < 0x20 or byte == 0x7f) return false;
+    }
+    return true;
+}
+
+pub fn readSource(io: std.Io, arena: std.mem.Allocator, directory: []const u8, path: []const u8) !evidence.Document {
+    if (!std.Io.Dir.path.isAbsolute(directory)) return error.KnowledgeDirectoryMustBeAbsolute;
+    if (path.len > 4096 or std.mem.findAny(u8, path, "\\:") != null) return error.InvalidSourcePath;
+    var parts = std.mem.splitScalar(u8, path, '/');
+    var dir = try std.Io.Dir.openDirAbsolute(io, directory, .{ .follow_symlinks = false });
+    defer dir.close(io);
+    var name = parts.next() orelse return error.InvalidSourcePath;
+    while (parts.next()) |next| {
+        if (!allowedName(name)) return error.InvalidSourcePath;
+        const child = try dir.openDir(io, name, .{ .follow_symlinks = false });
+        dir.close(io);
+        dir = child;
+        name = next;
+    }
+    if (!allowedName(name) or !supportedFile(name, .sources)) return error.UnsupportedSource;
+    const entry = try dir.statFile(io, name, .{ .follow_symlinks = false });
+    if (entry.kind != .file or entry.size > max_file_bytes) return error.UnsupportedSource;
+    const file = try dir.openFile(io, name, .{ .allow_directory = false, .follow_symlinks = false });
+    defer file.close(io);
+    const stat = try file.stat(io);
+    if (stat.kind != .file or stat.size > max_file_bytes) return error.UnsupportedSource;
+    var buffer: [4096]u8 = undefined;
+    var reader = file.reader(io, &buffer);
+    const body = reader.interface.allocRemaining(arena, .limited(max_file_bytes)) catch |err|
+        return if (err == error.ReadFailed) reader.err orelse err else err;
+    return evidence.index(arena, body);
 }
 
 const RankedMatch = struct {
@@ -119,6 +192,7 @@ const Scan = struct {
     io: std.Io,
     allocator: std.mem.Allocator,
     terms: *const Terms,
+    kinds: FileKinds,
     matches: [max_matches]RankedMatch = undefined,
     len: usize = 0,
     entries: usize = 0,
@@ -153,8 +227,7 @@ const Scan = struct {
                         try self.visit(child, path, depth + 1);
                     },
                     .file => {
-                        const ext = std.Io.Dir.path.extension(entry.name);
-                        if (!std.ascii.eqlIgnoreCase(ext, ".md") and !std.ascii.eqlIgnoreCase(ext, ".txt")) continue;
+                        if (!supportedFile(entry.name, self.kinds)) continue;
                         const path = try self.relativePath(prefix, entry.name);
                         defer self.allocator.free(path);
                         try self.consider(dir, entry.name, path);
