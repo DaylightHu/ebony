@@ -102,7 +102,7 @@ pub const State = struct {
         };
         self.finished.reset();
         const future = switch (self.mode) {
-            .expand => io.concurrent(explore, .{ io, allocator, config, self.environ, task.context, task.history, &self.finished }),
+            .expand => io.concurrent(explore, .{ io, allocator, config, self.environ, task.context, task.history, task.goals, &self.finished }),
             .chat => io.concurrent(chat_mode.run, .{ io, allocator, config, self.environ, task.context, &self.finished }),
         } catch |err| {
             allocator.free(saved_question);
@@ -295,6 +295,9 @@ const explore_prompt =
     \\Choose start_here only when suggesting branches. Report deferred details in later.
     \\{"plan":{"question":"plain question","current_understanding":"scope",
     \\ "needs_sources":true,"branches":[]}}
+    \\goals lists the user's explicit research or reading requests separately from branches.
+    \\If goals are already supplied in context, use those IDs. For open exploration with
+    \\no specific research requests, leave goals empty. Revisions change branches, not goals.
     \\Each branch has title and why. If you include branches, start_here is the one-based
     \\number of the branch you would suggest exploring first.
     \\Search to clarify or verify this question. A discovery search finds an entry point.
@@ -305,7 +308,7 @@ const explore_prompt =
     \\discovery only. A fetched source has its own ID and immutable passages.
     \\Use {"inspect":{"source":1,"from":42}} to move a source window. Use next or
     \\sections[].from to navigate. A heading alone cannot prove details. Record before
-    \\changing a window. Cite only passage IDs whose text is visible in THIS request.
+    \\changing a window. For findings, cite only text in the current passages array.
     \\Never submit quotations, offsets or passage text as evidence fields.
     \\{"record":[{"question":"question researched","conclusion":"supported conclusion",
     \\ "evidence":[{"source":1,"passage":42}]}]}
@@ -326,7 +329,9 @@ const explore_prompt =
     \\ "needs_sources":true,"branches":[]},"why":"what changes and why","findings":[]}}
     \\Give a short example when it makes the present question easier to think about.
     \\For readings, omit branch for this node and use a one-based branch number for
-    \\a child. Link each reading to an accepted finding and its supporting source.
+    \\a child. For an explicit goal set goal to its one-based ID instead of branch.
+    \\Each reading needs a source and either an accepted finding or a body passage
+    \\that has been shown (see seen_passages). Use accepted findings for conclusions.
     \\Give a short read_for that tells the user what to look for. Mention a section only
     \\when present in the source. Compare the accuracy, relevance, explanatory depth,
     \\and coverage of the text you read. Recommend only material worth reading for the
@@ -364,9 +369,17 @@ const expand_prompt =
     \\IDs from the working draft (or revision.plan if present). Choose the topics
     \\that survived research, put a useful entry first, then order by what each topic
     \\helps the reader understand next. Return [] when no child topic is warranted.
+    \\Requested goals have their own results and do not need duplicate outline entries.
     \\A reading's branch uses the original ID from that plan, not its position in
     \\outline. Omit branch for material useful to the current node as a whole. A
     \\topic may remain in outline without a reading if you have no suitable source.
+    \\{"report":{"outline":[],"goal_results":[{"goal":1},{"goal":2,"gap":"what remains unverified"}],
+    \\ "readings":[{"goal":1,"source":1,"passage":42,"read_for":"section and what to look for"}]}}
+    \\A completed goal needs a verified reading of the kind requested. Document what
+    \\is still missing and include useful partial readings. A gap cannot be deferred
+    \\as follow_up. For explicit goals, progress is optional. If
+    \\review_unresolved_goals is present, use any promising remaining evidence or report the gap.
+    \\Use searches to fill distinct gaps, including actual project examples when asked about practice.
     \\In progress, explain what the research supports and identify any unresolved part.
     \\For example, when findings and branches already exist:
     \\{"report":{"outline":[2,1],"progress":{"status":"answered","text":"what the research supports",
@@ -376,7 +389,8 @@ const expand_prompt =
 const compact_prompt =
     \\Some sources are listed without passage text. Inspect a listed source to
     \\activate its window. A newly fetched batch is visible for the next request;
-    \\after that up to two recently opened sources stay active.
+    \\after that up to two recently opened sources stay active. seen_passages records
+    \\which body passages from prior windows can still support a reading recommendation.
     \\Use inspected_from to avoid rereading windows unless you need them visible
     \\to record a specific finding. Read only candidates without a read outcome.
     \\For fetched or reused candidates, inspect the source ID in the outcome.
@@ -405,6 +419,8 @@ const local_prompt =
     \\recommending a local file. Keep local paths and private details out of web queries.
 ;
 
+const PassageRange = struct { first: usize, last: usize };
+
 const Source = struct {
     id: usize,
     url: []const u8 = "",
@@ -416,6 +432,25 @@ const Source = struct {
     active_round: usize = 0,
     inspected_from: [max_inspects]usize = undefined,
     inspected_count: usize = 0,
+    seen: std.ArrayList(PassageRange) = .empty,
+
+    fn remember(self: *Source, arena: std.mem.Allocator, window: []const evidence.PassageView) !void {
+        if (window.len == 0) return;
+        var range: PassageRange = .{ .first = window[0].id, .last = window[window.len - 1].id };
+        var i: usize = 0;
+        while (i < self.seen.items.len) {
+            const previous = self.seen.items[i];
+            if (previous.last + 1 < range.first) {
+                i += 1;
+                continue;
+            }
+            if (range.last + 1 < previous.first) break;
+            range.first = @min(range.first, previous.first);
+            range.last = @max(range.last, previous.last);
+            _ = self.seen.orderedRemove(i);
+        }
+        try self.seen.insert(arena, i, range);
+    }
 };
 
 const SourceView = struct {
@@ -430,9 +465,11 @@ const SourceView = struct {
     next: ?usize,
     window_from: ?usize = null,
     inspected_from: ?[]const usize = null,
+    seen_passages: []const PassageRange,
+    last_excerpt: ?evidence.PassageView = null,
 };
 
-fn buildSourceViews(arena: std.mem.Allocator, sources: []const Source, round: usize) ![]const SourceView {
+fn buildSourceViews(arena: std.mem.Allocator, persistent: std.mem.Allocator, sources: []Source, round: usize) ![]const SourceView {
     const views = try arena.alloc(SourceView, sources.len);
     var active: std.StaticBitSet(max_sources) = .empty;
     for (0..@min(max_active_sources, sources.len)) |_| {
@@ -455,6 +492,7 @@ fn buildSourceViews(arena: std.mem.Allocator, sources: []const Source, round: us
             })
         else
             .{ .passages = &.{}, .next = null };
+        try source.remember(persistent, window.passages);
         const sections = try arena.alloc(evidence.Section, @min(if (opened) @as(usize, 64) else 12, doc.sections.len));
         for (sections, doc.sections[0..sections.len]) |*dest, section| {
             dest.* = .{ .title = utf8Prefix(section.title, 128), .from = section.from };
@@ -468,6 +506,11 @@ fn buildSourceViews(arena: std.mem.Allocator, sources: []const Source, round: us
             .sections = sections,
             .sections_truncated = sections.len < doc.sections.len,
             .passages = window.passages,
+            .seen_passages = source.seen.items,
+            .last_excerpt = if (!opened) .{
+                .id = source.window_from,
+                .text = utf8Prefix(doc.resolve(source.window_from).?, 320),
+            } else null,
             .next = window.next,
             .window_from = if (opened) source.window_from else null,
             .inspected_from = if (source.inspected_count != 0)
@@ -490,6 +533,7 @@ const ExplorePlan = struct {
     needs_sources: bool,
     branches: []const ExploreBranch,
     start_here: ?usize = null,
+    goals: []const []const u8 = &.{},
 };
 
 const ExploreSearch = struct {
@@ -519,6 +563,62 @@ const Candidate = struct {
     read: ?ReadOutcome = null,
 };
 
+fn normalizedWebUrl(arena: std.mem.Allocator, raw: []const u8) !?[]const u8 {
+    const url = std.mem.sliceTo(raw, '#');
+    if (url.len > 8192) return null;
+    for (url) |byte| if (byte < 0x21 or byte > 0x7e) return null;
+    var uri = std.Uri.parse(url) catch return null;
+    const host = uri.host orelse return null;
+    if (uri.user != null or uri.password != null) return null;
+    const https = std.ascii.eqlIgnoreCase(uri.scheme, "https");
+    if (!https and !std.ascii.eqlIgnoreCase(uri.scheme, "http")) return null;
+    uri.scheme = if (https) "https" else "http";
+    uri.host = .{ .percent_encoded = try std.ascii.allocLowerString(arena, host.percent_encoded) };
+    if (uri.port == @as(u16, if (https) 443 else 80)) uri.port = null;
+    return try std.fmt.allocPrint(arena, "{f}", .{uri});
+}
+
+fn slashVariants(left: []const u8, right: []const u8) bool {
+    const short, const long = if (left.len < right.len) .{ left, right } else .{ right, left };
+    return long.len == short.len + 1 and long[short.len] == '/' and
+        std.mem.findScalar(u8, short, '?') == null and std.mem.eql(u8, short, long[0..short.len]);
+}
+
+const WebReads = struct {
+    outcomes: std.StringHashMapUnmanaged(ReadOutcome) = .empty,
+    attempts: usize = 0,
+    cache_hits: usize = 0,
+
+    fn reuse(self: *WebReads, page: SearchCandidate, candidates: []const Candidate) ?ReadOutcome {
+        if (self.outcomes.get(page.url)) |previous| {
+            self.cache_hits += 1;
+            return switch (previous) {
+                .fetched, .reused => |source| .{ .reused = source },
+                .failed => |reason| .{ .previous_failure = reason },
+                else => unreachable,
+            };
+        }
+
+        // A slash can change a route. Only use a search-result alias when
+        // both entries identify the same page and one has already been read.
+        const preview = page.snippet orelse page.summary orelse return null;
+        if (page.title.len == 0 or preview.len == 0) return null;
+        for (candidates) |candidate| {
+            const prior = candidate.preview;
+            if (!slashVariants(page.url, prior.url) or !std.mem.eql(u8, page.title, prior.title) or
+                !std.mem.eql(u8, preview, prior.snippet orelse prior.summary orelse "")) continue;
+            switch (candidate.read orelse continue) {
+                .fetched, .reused => |id| {
+                    self.cache_hits += 1;
+                    return .{ .reused = id };
+                },
+                else => continue,
+            }
+        }
+        return null;
+    }
+};
+
 const ResearchTurn = struct {
     search: ExploreSearch,
     returned: ?usize = null,
@@ -537,6 +637,27 @@ const ExploreRevision = struct {
     findings: []const usize,
 };
 
+const Reading = struct {
+    branch: ?usize = null,
+    goal: ?usize = null,
+    finding: ?usize = null,
+    passage: ?usize = null,
+    source: usize,
+    read_for: []const u8,
+
+    fn anchor(self: Reading, findings: []const ResearchFinding) ?usize {
+        if (self.passage) |passage| return passage;
+        const id = self.finding orelse return null;
+        if (id == 0 or id > findings.len) return null;
+        for (findings[id - 1].evidence) |ref| {
+            if (ref.source == self.source) return ref.passage;
+        }
+        return null;
+    }
+};
+
+const GoalResult = struct { goal: usize, gap: ?[]const u8 = null };
+
 const ExploreReport = struct {
     progress: ?struct {
         status: enum { answered, follow_up, open },
@@ -547,12 +668,8 @@ const ExploreReport = struct {
     example: ?struct { text: []const u8, findings: []const usize = &.{} } = null,
     later: []const []const u8 = &.{},
     outline: ?[]const usize = null,
-    readings: []const struct {
-        branch: ?usize = null,
-        finding: usize,
-        source: usize,
-        read_for: []const u8,
-    } = &.{},
+    readings: []const Reading = &.{},
+    goal_results: []const GoalResult = &.{},
 };
 
 const ExploreInspect = struct { source: usize, from: usize };
@@ -662,6 +779,7 @@ const LocalResearch = struct {
 
 const ResearchState = struct {
     draft: ?ExplorePlan = null,
+    goals: []const []const u8 = &.{},
     revisions: std.ArrayList(ExploreRevision) = .empty,
     findings: std.ArrayList(ResearchFinding) = .empty,
     record_result: ?RecordResult = null,
@@ -670,6 +788,7 @@ const ResearchState = struct {
     recalls: usize = 0,
     recall_result: ?RecallResult = null,
     repair: ?Repair = null,
+    goal_review: ?[]const GoalResult = null,
     local: ?LocalResearch = null,
 
     fn record(self: *ResearchState, arena: std.mem.Allocator, batch: []const RawFinding, views: []const SourceView) !void {
@@ -900,6 +1019,7 @@ const Snapshot = struct {
     arena: std.heap.ArenaAllocator,
     context: []const u8,
     history: []const HistoryNode,
+    goals: []const []const u8 = &.{},
 };
 
 fn archiveNode(arena: std.mem.Allocator, history: *std.ArrayList(HistoryNode), node: *const graph.Node) !void {
@@ -955,6 +1075,52 @@ fn recentContext(arena: std.mem.Allocator, node: *const graph.Node, limit: usize
     return recent.items;
 }
 
+// Keep explicit numbered requests verbatim, independently of the model's plan.
+fn numberedGoals(arena: std.mem.Allocator, question: []const u8) ![]const []const u8 {
+    if (std.mem.find(u8, question, "```") != null) return &.{};
+    var goals: std.ArrayList([]const u8) = .empty;
+    var start: ?usize = null;
+    var pos: usize = 0;
+    while (pos < question.len) : (pos += 1) {
+        if (!std.ascii.isDigit(question[pos])) continue;
+        const before = question[0..pos];
+        if (pos != 0 and !std.ascii.isWhitespace(question[pos - 1]) and
+            !std.mem.endsWith(u8, before, ":") and !std.mem.endsWith(u8, before, "：") and
+            !std.mem.endsWith(u8, before, "；") and !std.mem.endsWith(u8, before, ";")) continue;
+        var end = pos + 1;
+        while (end < question.len and std.ascii.isDigit(question[end])) : (end += 1) {}
+        const number = std.fmt.parseInt(usize, question[pos..end], 10) catch continue;
+        if (number != goals.items.len + (if (start == null) @as(usize, 1) else 2)) continue;
+        const tail = question[end..];
+        const marker_len: usize = if (std.mem.startsWith(u8, tail, "、"))
+            "、".len
+        else if (tail.len >= 2 and (tail[0] == '.' or tail[0] == ')') and !std.ascii.isDigit(tail[1]))
+            1
+        else
+            continue;
+        if (start) |first| {
+            const item = std.mem.trim(u8, question[first..pos], " \t\r\n");
+            if (item.len == 0) return &.{};
+            try goals.append(arena, item);
+        }
+        start = end + marker_len;
+        pos = start.? - 1;
+    }
+    if (goals.items.len == 0) return &.{};
+    const last = std.mem.trim(u8, question[start.?..], " \t\r\n");
+    if (last.len == 0) return &.{};
+    try goals.append(arena, last);
+    for (goals.items) |*goal| {
+        if (std.mem.findAny(u8, goal.*, "\r\n") == null) continue;
+        const line = try arena.dupe(u8, goal.*);
+        for (line) |*byte| if (byte.* == '\n' or byte.* == '\r') {
+            byte.* = ' ';
+        };
+        goal.* = line;
+    }
+    return goals.items;
+}
+
 fn snapshot(
     allocator: std.mem.Allocator,
     question: []const u8,
@@ -1005,7 +1171,7 @@ fn snapshot(
         .children = children.items,
         .recent_dialogue = recent,
     }, .{ .emit_null_optional_fields = false });
-    return .{ .arena = arena, .context = context, .history = history.items };
+    return .{ .arena = arena, .context = context, .history = history.items, .goals = try numberedGoals(temp, question) };
 }
 
 fn snapshotChat(
@@ -1058,6 +1224,7 @@ fn modelContext(arena: std.mem.Allocator, state: *const ResearchState, views: []
     }
     return std.json.Stringify.valueAlloc(arena, .{
         .draft = state.draft,
+        .goals = if (state.goals.len != 0) state.goals else null,
         .last_revision = if (state.revisions.getLastOrNull()) |revision| revision.why else null,
         .sources = views,
         .research = research,
@@ -1075,6 +1242,7 @@ fn modelContext(arena: std.mem.Allocator, state: *const ResearchState, views: []
         .search_stop = search_stop,
         .fetch_stop = fetch_stop,
         .repair = state.repair,
+        .review_unresolved_goals = state.goal_review,
         .local = state.local,
     }, .{ .emit_null_optional_fields = false });
 }
@@ -1118,6 +1286,7 @@ fn explore(
     environ: *const std.process.Environ.Map,
     context: []const u8,
     history: []const HistoryNode,
+    goals: []const []const u8,
     finished: *std.Io.Event,
 ) anyerror!Reply {
     defer finished.set(io);
@@ -1198,8 +1367,10 @@ fn explore(
     const SearchResponse = struct {
         results: []const SearchCandidate,
     };
-    var state: ResearchState = .{ .local = if (local_enabled) .{} else null };
+    var state: ResearchState = .{ .goals = goals, .local = if (local_enabled) .{} else null };
     var sources: std.ArrayList(Source) = .empty;
+    var web_reads: WebReads = .{};
+    var research: std.ArrayList(ResearchTurn) = .empty;
     var completed_report: ?ExploreReport = null;
     var last_round: usize = 0;
     defer if (config.agent.trace) {
@@ -1219,14 +1390,15 @@ fn explore(
             .readings = if (completed_report) |r| r.readings.len else 0,
             .local_sources = local_count,
             .web_sources = sources.items.len - local_count,
+            .searches = research.items.len,
+            .fetch_attempts = web_reads.attempts,
+            .fetch_cache_hits = web_reads.cache_hits,
             .elapsed_ms = explore_start.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds(),
         });
     };
-    var research: std.ArrayList(ResearchTurn) = .empty;
     var candidates: std.ArrayList(Candidate) = .empty;
     // Research turns keep slices into the candidate list.
     try candidates.ensureTotalCapacity(temp, max_searches * candidates_per_search);
-    var fetched_urls: std.StringHashMapUnmanaged(ReadOutcome) = .empty;
     const turn_limit: usize = if (local_enabled) max_model_turns + 2 * max_local_actions else max_model_turns;
     for (1..turn_limit + 1) |round| {
         last_round = round;
@@ -1240,9 +1412,9 @@ fn explore(
             if (round >= turn_limit - 1 or (state.repair != null and state.repair.?.report_only)) break :required .report;
             break :required null;
         };
-        const views = try buildSourceViews(request, sources.items, round);
+        const views = try buildSourceViews(request, temp, sources.items, round);
         const model_research = try compactResearch(request, research.items);
-        const material = try modelContext(request, &state, views, model_research, required_action, search_stop, fetch_stop, fetched_urls.count(), turn_limit - round);
+        const material = try modelContext(request, &state, views, model_research, required_action, search_stop, fetch_stop, web_reads.attempts, turn_limit - round);
         const user_content = try std.fmt.allocPrint(request, "Task (json):\n{s}\nSearch material (json):\n{s}", .{ context, material });
         const chat_payload = try std.json.Stringify.valueAlloc(request, .{
             .model = model_id,
@@ -1324,7 +1496,7 @@ fn explore(
                 });
                 return renderExplore(allocator, &state, .{ .failure = message }, sources.items, candidates.items, null);
             }
-            state.repair = .{ .previous_reply = content, .problem = issue, .report_only = reply.report != null and state.draft != null and required_action != .discover };
+            state.repair = .{ .previous_reply = content, .problem = issue, .report_only = reply.report != null and state.draft != null and required_action != .discover and state.goals.len == 0 };
             continue;
         }
         state.repair = null;
@@ -1334,7 +1506,34 @@ fn explore(
         state.record_result = null;
         if (reply.plan != null or reply.revise != null) continue;
         if (reply.report) |report| {
-            const result = try renderExplore(allocator, &state, .{ .report = report }, sources.items, candidates.items, search_stop orelse fetch_stop);
+            if (state.goal_review == null and required_action != .report) {
+                for (report.goal_results) |goal| {
+                    if (goal.gap == null) continue;
+                    const could_search = search_stop == null and research.items.len < max_searches;
+                    const could_read = fetch_stop == null and web_reads.attempts < max_fetches and for (candidates.items) |candidate| {
+                        if (candidate.read == null and !web_reads.outcomes.contains(candidate.preview.url)) break true;
+                    } else false;
+                    const could_inspect = state.inspects < max_inspects and for (sources.items) |source| {
+                        for (source.seen.items) |range| {
+                            if (range.first == 1 and range.last == source.document.passages.len) break;
+                        } else break true;
+                    } else false;
+                    const could_search_local = if (state.local) |local| local.actions_remaining != 0 else false;
+                    if (could_search or could_read or could_inspect or could_search_local)
+                        state.goal_review = report.goal_results;
+                    break;
+                }
+                if (state.goal_review != null) continue;
+            }
+            const limit: ?[]const u8 = if (required_action == .report and round >= turn_limit - 1)
+                "Research reached the model turn limit."
+            else if (web_reads.attempts == max_fetches)
+                "Web reading limit reached."
+            else if (research.items.len == max_searches)
+                "Web search limit reached."
+            else
+                null;
+            const result = try renderExplore(allocator, &state, .{ .report = report }, sources.items, candidates.items, search_stop orelse fetch_stop orelse limit);
             completed_report = report;
             return result;
         }
@@ -1373,14 +1572,14 @@ fn explore(
             const first = candidates.items.len;
             for (search.results) |page| {
                 if (candidates.items.len - first == candidates_per_search) break;
-                const url = std.mem.sliceTo(page.url, '#');
-                if (url.len > 8192 or std.mem.findAny(u8, url, " \t\r\n") != null) continue;
-                const uri = std.Uri.parse(url) catch continue;
-                if (!std.ascii.eqlIgnoreCase(uri.scheme, "https") and !std.ascii.eqlIgnoreCase(uri.scheme, "http")) continue;
-                if (uri.host == null or uri.user != null or uri.password != null) continue;
-                var preview = page;
-                preview.url = url;
-                candidates.appendAssumeCapacity(.{ .id = candidates.items.len + 1, .preview = preview });
+                const url = try normalizedWebUrl(temp, page.url) orelse continue;
+                for (candidates.items[first..]) |prior| {
+                    if (std.mem.eql(u8, prior.preview.url, url)) break;
+                } else {
+                    var preview = page;
+                    preview.url = url;
+                    candidates.appendAssumeCapacity(.{ .id = candidates.items.len + 1, .preview = preview });
+                }
             }
             const turn = &research.items[research.items.len - 1];
             turn.returned = search.results.len;
@@ -1401,15 +1600,12 @@ fn explore(
             const candidate = &candidates.items[id - 1];
             if (candidate.read != null) continue;
             const url = candidate.preview.url;
-            if (fetched_urls.get(url)) |previous| {
-                candidate.read = switch (previous) {
-                    .fetched => |source| .{ .reused = source },
-                    .failed => |reason| .{ .previous_failure = reason },
-                    else => unreachable,
-                };
+            if (web_reads.reuse(candidate.preview, candidates.items)) |previous| {
+                candidate.read = previous;
+                if (previous == .reused) sources.items[previous.reused - 1].active_round = round;
                 continue;
             }
-            const budget_reason: ?[]const u8 = if (fetched_urls.count() == max_fetches) "FetchBudgetReached" else null;
+            const budget_reason: ?[]const u8 = if (web_reads.attempts == max_fetches) "FetchBudgetReached" else null;
             const skip_reason = fetch_stop orelse budget_reason;
             if (skip_reason) |reason| {
                 candidate.read = .{ .skipped = reason };
@@ -1426,6 +1622,7 @@ fn explore(
 
             const fetch_start = std.Io.Clock.awake.now(io);
             var fetch_trace: FetchTrace = .{};
+            web_reads.attempts += 1;
             const fetched_result = fetch_backend.?.read(temp, &client, url, response_buffer, &fetch_trace);
             const fetch_ms = fetch_start.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
             const outcome: ReadOutcome = read: {
@@ -1445,6 +1642,18 @@ fn explore(
                 const page_text = std.mem.trim(u8, fetched.content, " \t\r\n");
                 if (page_text.len == 0) break :read .{ .failed = "EmptyContent" };
                 if (isMissingPage(fetched.title, page_text)) break :read .{ .failed = "MissingPage" };
+                const resolved = if (fetch_trace.resolved_url) |target| try normalizedWebUrl(temp, target) else null;
+                if (resolved) |target| {
+                    if (web_reads.outcomes.get(target)) |prior| switch (prior) {
+                        .fetched, .reused => |source| break :read .{ .reused = source },
+                        else => {},
+                    };
+                }
+                for (sources.items) |source| {
+                    if (source.local_path == null and slashVariants(url, source.url) and
+                        std.mem.eql(u8, source.document.text, fetched.content))
+                        break :read .{ .reused = source.id };
+                }
                 const title = if (fetched.title.len != 0) fetched.title else candidate.preview.title;
                 try sources.append(temp, .{
                     .id = sources.items.len + 1,
@@ -1453,7 +1662,9 @@ fn explore(
                     .document = try evidence.index(temp, fetched.content),
                     .active_round = round,
                 });
-                break :read .{ .fetched = sources.items.len };
+                const fetched_outcome: ReadOutcome = .{ .fetched = sources.items.len };
+                if (resolved) |target| try web_reads.outcomes.put(temp, target, fetched_outcome);
+                break :read fetched_outcome;
             };
             if (config.agent.trace) {
                 traceEvent(io, .{
@@ -1472,7 +1683,7 @@ fn explore(
                     .outcome = outcome,
                 });
             }
-            try fetched_urls.put(temp, url, outcome);
+            try web_reads.outcomes.put(temp, url, outcome);
             candidate.read = outcome;
         }
     }
@@ -1484,6 +1695,12 @@ fn isParagraph(value: []const u8) bool {
 }
 
 fn validatePlan(plan: ExplorePlan) ?ExploreProblem {
+    for (plan.goals, 0..) |goal, i| {
+        if (!isParagraph(goal)) return .{ .code = "invalid_text", .field = "plan.goals", .index = i + 1, .reason = "Describe each requested goal on one line." };
+        for (plan.goals[0..i]) |other| {
+            if (std.mem.eql(u8, goal, other)) return .{ .code = "duplicate_goal", .field = "plan.goals", .index = i + 1, .reason = "List distinct requests." };
+        }
+    }
     if (!isParagraph(plan.question)) return .{ .code = "invalid_text", .field = "question", .reason = "Give one plain question for this round." };
     if (!isParagraph(plan.current_understanding)) return .{ .code = "invalid_text", .field = "current_understanding", .reason = "Describe the starting point from the note." };
     if (plan.start_here) |start| {
@@ -1512,7 +1729,7 @@ fn validateRevision(revision: ExploreRevision, finding_count: usize) ?ExplorePro
     return null;
 }
 
-fn validateReport(report: ExploreReport, state: *const ResearchState) ?ExploreProblem {
+fn validateReport(report: ExploreReport, state: *const ResearchState, sources: []const Source) ?ExploreProblem {
     var plan = state.draft.?;
     const findings = state.findings.items;
     if (report.revision) |revision| {
@@ -1541,27 +1758,72 @@ fn validateReport(report: ExploreReport, state: *const ResearchState) ?ExplorePr
         if (!isParagraph(item)) return .{ .code = "invalid_text", .field = "later", .index = i, .reason = "Keep each deferred question in a single paragraph." };
     }
     for (report.readings, 1..) |reading, i| {
+        if (reading.goal) |goal| {
+            if (goal == 0 or goal > state.goals.len or reading.branch != null)
+                return .{ .code = "invalid_goal_reading", .field = "readings.goal", .index = i, .reason = "Use an existing goal ID without a branch." };
+        }
         if (reading.branch) |branch| {
             if (branch == 0 or branch > plan.branches.len)
                 return .{ .code = "unknown_branch", .field = "readings.branch", .index = i, .branch = branch, .reason = "Use a branch in the final plan or omit branch for the current node." };
             if (std.mem.findScalar(usize, outline, branch) == null)
                 return .{ .code = "unselected_branch", .field = "readings.branch", .index = i, .branch = branch, .reason = "Keep readings for selected branches and the current question." };
         }
-        if (reading.finding == 0 or reading.finding > findings.len)
-            return .{ .code = "unknown_finding", .field = "readings.finding", .index = i, .finding_id = reading.finding, .reason = "Use a previously accepted finding ID." };
         if (!isParagraph(reading.read_for))
             return .{ .code = "invalid_text", .field = "readings.read_for", .index = i, .reason = "Give a reading goal." };
-        for (findings[reading.finding - 1].evidence) |item| {
-            if (item.source == reading.source) break;
-        } else return .{ .code = "unsupported_source", .field = "readings.source", .index = i, .finding_id = reading.finding, .source = reading.source, .reason = "Use a source that supports the reading's finding." };
+        if (reading.source == 0 or reading.source > sources.len)
+            return .{ .code = "unknown_source", .field = "readings.source", .index = i, .reason = "Use a source whose text was opened, rather than a search candidate." };
+        if ((reading.finding == null) == (reading.passage == null))
+            return .{ .code = "missing_reading_evidence", .field = "readings", .index = i, .reason = "Supply either a finding or a source passage." };
+        const passage = reading.anchor(findings) orelse
+            return .{ .code = "unsupported_source", .field = "readings.finding", .index = i, .reason = "Use an accepted finding supported by this source." };
+        if (reading.passage != null) {
+            const source = sources[reading.source - 1];
+            for (source.seen.items) |range| {
+                if (passage >= range.first and passage <= range.last) break;
+            } else return .{ .code = "unread_passage", .field = "readings.passage", .index = i, .reason = "Open the relevant body passage before recommending it." };
+            for (source.document.sections) |section| {
+                if (section.from == passage)
+                    return .{ .code = "heading_only", .field = "readings.passage", .index = i, .reason = "Choose body text demonstrating the reading's relevance." };
+            }
+        }
     }
-    const progress = report.progress orelse return .{ .code = "missing_progress", .field = "report.progress", .reason = "Say what this answers, what to pursue, or what evidence is still missing." };
+    if (validateGoals(state.goals, report)) |issue| return issue;
+    const progress = report.progress orelse {
+        if (state.goals.len != 0) return null;
+        return .{ .code = "missing_progress", .field = "progress", .reason = "Say what this answers, what to pursue, or what evidence is still missing." };
+    };
     if (!isParagraph(progress.text))
         return .{ .code = "invalid_text", .field = "report.progress.text", .reason = "Describe the outcome in one paragraph." };
     if (progress.status == .follow_up and outline.len == 0)
         return .{ .code = "missing_branch", .field = "report.progress.status", .reason = "A follow-up needs a question in the final plan. Use open for an unresolved evidence gap." };
     if (plan.needs_sources and progress.status == .answered and progress.findings.len == 0)
             return .{ .code = "missing_findings", .field = "report.progress.findings", .reason = "Cite evidence for the answer or leave the question open." };
+    return null;
+}
+
+fn validateGoals(goals: []const []const u8, report: ExploreReport) ?ExploreProblem {
+    for (report.goal_results, 0..) |result, i| {
+        if (result.goal == 0 or result.goal > goals.len)
+            return .{ .code = "unknown_goal", .field = "goal_results", .index = i + 1, .reason = "Use one-based IDs from goals." };
+        for (report.goal_results[0..i]) |prior| {
+            if (prior.goal == result.goal)
+                return .{ .code = "duplicate_goal", .field = "goal_results", .index = i + 1, .reason = "Give each goal exactly one result." };
+        }
+        if (result.gap) |gap| {
+            if (!isParagraph(gap))
+                return .{ .code = "invalid_gap", .field = "goal_results.gap", .index = i + 1, .reason = "State specifically what remains unresolved." };
+            if (report.progress) |progress| {
+                if (progress.status != .open)
+                    return .{ .code = "incomplete_goals", .field = "progress.status", .reason = "An unresolved request requires open progress or no progress field." };
+            }
+        } else {
+            for (report.readings) |reading| {
+                if (reading.goal == result.goal) break;
+            } else return .{ .code = "missing_goal_evidence", .field = "goal_results", .index = i + 1, .reason = "Provide a verified reading for this goal or describe the specific gap." };
+        }
+    }
+    if (report.goal_results.len != goals.len)
+        return .{ .code = "missing_goal_result", .field = "goal_results", .reason = "Return a result for every explicit goal, including any unresolved goals." };
     return null;
 }
 
@@ -1588,12 +1850,13 @@ fn applyAction(arena: std.mem.Allocator, state: *ResearchState, sources: []Sourc
         if (state.draft != null) return .{ .code = "existing_plan", .field = "plan", .reason = "Use revise to update the draft and continue, or revision inside report when finishing." };
         if (validatePlan(plan)) |issue| return issue;
         state.draft = plan;
+        if (state.goals.len == 0) state.goals = plan.goals;
     } else if (reply.revise) |revision| {
         if (validateRevision(revision, state.findings.items.len)) |issue| return issue;
         try state.revisions.append(arena, revision);
         state.draft = revision.plan;
     } else if (reply.report) |report| {
-        return validateReport(report, state);
+        return validateReport(report, state, sources);
     } else if (reply.recall) |request| {
         if (state.recalls >= max_recalls)
             return .{ .code = "recall_limit", .field = "recall", .reason = "No history reads remain. Continue with the context already provided." };
@@ -1674,7 +1937,7 @@ fn renderExplore(
         .failure => .{},
     };
     const draft = state.draft orelse switch (outcome) {
-        .failure => |message| return .{ .text = try allocator.dupe(u8, message) },
+        .failure => |message| return renderFailure(allocator, state.goals, message),
         .report => return error.MissingResearchPlan,
     };
     const plan = if (report.revision) |revision| revision.plan else draft;
@@ -1697,48 +1960,76 @@ fn renderExplore(
         links.deinit(allocator);
     }
     switch (outcome) {
-        .report => try writeOverview(allocator, &out, &links, plan, order, report, sources, state.findings.items, source_stop),
-        .failure => |message| try out.writer.writeAll(message),
+        .report => try writeOverview(allocator, &out, &links, state, plan, order, report, sources, source_stop),
+        .failure => |message| try writeResearchFailure(&out.writer, state.goals, message),
     }
     try out.writer.writeAll(Reply.archive_boundary);
     if (outcome == .failure) try out.writer.print("Incomplete research\n{s}\n\n", .{outcome.failure});
-    try writeResearchArchive(allocator, &out, &links, plan, order, report, sources, state.findings.items, candidates, state.revisions.items);
+    try writeResearchArchive(allocator, &out, &links, plan, order, report, sources, state, candidates);
     const reply_text = try out.toOwnedSlice();
     errdefer allocator.free(reply_text);
     return .{ .text = reply_text, .links = try links.toOwnedSlice(allocator) };
+}
+
+fn renderFailure(allocator: std.mem.Allocator, goals: []const []const u8, message: []const u8) !Reply {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    try writeResearchFailure(&out.writer, goals, message);
+    return .{ .text = try out.toOwnedSlice() };
+}
+
+fn writeResearchFailure(writer: *std.Io.Writer, goals: []const []const u8, message: []const u8) !void {
+    try writer.writeAll(message);
+    for (goals, 1..) |goal, id| try writer.print("\n\n{d}. {s}\n   - Unresolved — no verified report.", .{ id, goal });
 }
 
 fn writeOverview(
     allocator: std.mem.Allocator,
     out: *std.Io.Writer.Allocating,
     links: *std.ArrayList(Reply.Link),
+    state: *const ResearchState,
     plan: ExplorePlan,
     order: []const usize,
     report: ExploreReport,
     sources: []const Source,
-    findings: []const ResearchFinding,
     source_stop: ?[]const u8,
 ) !void {
     const writer = &out.writer;
-    const progress = report.progress.?;
+    var unresolved = false;
+    for (state.goals, 1..) |goal, id| {
+        try writeTopic(allocator, out, links, id, .{ .goal = id }, goal, report.readings, sources, state.findings.items);
+        for (report.goal_results) |result| {
+            if (result.goal != id) continue;
+            if (result.gap) |gap| {
+                unresolved = true;
+                try writer.print("\n   - Unresolved — {s}", .{gap});
+            }
+            break;
+        }
+    }
     const current_has_readings = for (report.readings) |reading| {
-        if (reading.branch == null) break true;
+        if (reading.branch == null and reading.goal == null) break true;
     } else false;
-    const show_current = current_has_readings or (order.len == 0 and progress.status == .answered);
-    const current_title = if (current_has_readings) plan.question else progress.text;
-    for (order, 1..) |id, number| {
-        try writeTopic(allocator, out, links, number, id, plan.branches[id - 1].title, report, sources, findings);
+    const progress = report.progress;
+    const show_current = current_has_readings or
+        (state.goals.len == 0 and order.len == 0 and progress != null and progress.?.status == .answered);
+    for (order, state.goals.len + 1..) |id, number| {
+        try writeTopic(allocator, out, links, number, .{ .branch = id }, plan.branches[id - 1].title, report.readings, sources, state.findings.items);
     }
     if (show_current)
-        try writeTopic(allocator, out, links, order.len + 1, null, current_title, report, sources, findings);
+        try writeTopic(allocator, out, links, state.goals.len + order.len + 1, .{}, if (current_has_readings) plan.question else progress.?.text, report.readings, sources, state.findings.items);
 
-    if (progress.status == .open) {
-        if (out.written().len != 0) try writer.writeAll("\n\n");
-        try writer.writeAll(progress.text);
-    }
-    if (report.readings.len == 0 and plan.needs_sources) {
-        if (out.written().len != 0) try writer.writeAll("\n\n");
-        try writer.writeAll(source_stop orelse "No suitable reading was verified.");
+    if (state.goals.len == 0) {
+        if (progress.?.status == .open) {
+            if (out.written().len != 0) try writer.writeAll("\n\n");
+            try writer.writeAll(progress.?.text);
+        }
+        if (report.readings.len == 0 and plan.needs_sources) {
+            if (out.written().len != 0) try writer.writeAll("\n\n");
+            try writer.writeAll(source_stop orelse "No suitable reading was verified.");
+        }
+    } else if (unresolved) {
+        if (source_stop) |stop| try writer.print("\n\n{s}", .{stop});
     }
 }
 
@@ -1747,9 +2038,9 @@ fn writeTopic(
     out: *std.Io.Writer.Allocating,
     links: *std.ArrayList(Reply.Link),
     number: usize,
-    branch: ?usize,
+    location: struct { goal: ?usize = null, branch: ?usize = null },
     title: []const u8,
-    report: ExploreReport,
+    readings: []const Reading,
     sources: []const Source,
     findings: []const ResearchFinding,
 ) !void {
@@ -1757,17 +2048,14 @@ fn writeTopic(
     if (number != 1) try writer.writeAll("\n\n");
     try writer.print("{d}. {s}", .{ number, std.mem.trim(u8, title, " \t") });
     var shown: std.StaticBitSet(max_sources) = .empty;
-    for (report.readings) |reading| {
-        if (reading.branch != branch or shown.isSet(reading.source - 1)) continue;
+    for (readings) |reading| {
+        if (reading.branch != location.branch or reading.goal != location.goal or shown.isSet(reading.source - 1)) continue;
         shown.set(reading.source - 1);
         const source = sources[reading.source - 1];
         const label = std.mem.trim(u8, reading.read_for, " \t");
         try writer.writeAll("\n   - ");
         if (source.local_path) |path| {
-            const finding = findings[reading.finding - 1];
-            const passage = for (finding.evidence) |ref| {
-                if (ref.source == source.id) break ref.passage;
-            } else unreachable;
+            const passage = reading.anchor(findings).?;
             const start = out.written().len;
             try writer.print("{s} — {s}:{d} ↗", .{ label, path, source.document.lineOf(passage) });
             const target = try allocator.dupe(u8, source.url);
@@ -1787,11 +2075,11 @@ fn writeResearchArchive(
     order: []const usize,
     report: ExploreReport,
     sources: []const Source,
-    findings: []const ResearchFinding,
+    state: *const ResearchState,
     candidates: []const Candidate,
-    revisions: []const ExploreRevision,
 ) !void {
     const writer = &out.writer;
+    const findings = state.findings.items;
     try writer.print("Question\n{s}\n\nStarting point\n{s}", .{ plan.question, plan.current_understanding });
     if (report.example) |example| {
         try writer.print("\n\nExample\n{s}", .{example.text});
@@ -1806,21 +2094,30 @@ fn writeResearchArchive(
         try writer.print("\n\n{s}\n{s}", .{ label, progress.text });
         for (progress.findings) |id| try writer.print(" [F{d}]", .{id});
     }
+    if (report.goal_results.len != 0) try writer.writeAll("\n\nRequested goals");
+    for (report.goal_results) |result| {
+        try writer.print("\n[{d}] {s}", .{ result.goal, state.goals[result.goal - 1] });
+        if (result.gap) |gap| try writer.print(" — Unresolved: {s}", .{gap});
+    }
     var reading_heading = false;
     for (report.readings) |reading| {
-        if (reading.branch != null) continue;
+        if (reading.branch != null or reading.goal != null) continue;
         if (!reading_heading) try writer.writeAll("\n\nRead here");
         reading_heading = true;
         const source = sources[reading.source - 1];
-        try writer.print("\n{s} [F{d}]\n    ", .{ reading.read_for, reading.finding });
+        try writer.print("\n{s}", .{reading.read_for});
+        if (reading.finding) |id| try writer.print(" [F{d}]", .{id});
+        try writer.writeAll("\n    ");
         if (source.local_path) |path| {
             try writer.writeAll(path);
         } else {
             try writeReferenceLink(allocator, out, links, source.url, null);
         }
-        for (findings[reading.finding - 1].evidence) |item| {
-            if (item.source == reading.source) try writer.print(" [S{d}:P{d}]", .{ item.source, item.passage });
-        }
+        if (reading.finding) |id| {
+            for (findings[id - 1].evidence) |item| {
+                if (item.source == reading.source) try writer.print(" [S{d}:P{d}]", .{ item.source, item.passage });
+            }
+        } else try writer.print(" [S{d}:P{d}]", .{ reading.source, reading.passage.? });
     }
     if (order.len != 0) {
         try writer.writeAll("\n\nNext nodes");
@@ -1835,7 +2132,7 @@ fn writeResearchArchive(
             });
         }
     }
-    for (revisions) |revision| {
+    for (state.revisions.items) |revision| {
         try writer.print("\n\nPlan revision\n{s}", .{revision.why});
         for (revision.findings) |id| try writer.print(" [F{d}]", .{id});
     }
@@ -1860,10 +2157,18 @@ fn writeResearchArchive(
         try writeReferenceFindings(writer, source, findings);
         for (report.readings) |reading| {
             if (reading.source != source.id) continue;
-            const branch = reading.branch orelse continue;
-            try writer.print("\n    {s} — {s} [F{d}]", .{
-                plan.branches[branch - 1].title, reading.read_for, reading.finding,
-            });
+            if (reading.goal) |id| {
+                try writer.print("\n    {s} — ", .{state.goals[id - 1]});
+            } else if (reading.branch) |id| {
+                try writer.print("\n    {s} — ", .{plan.branches[id - 1].title});
+            } else try writer.writeAll("\n    ");
+            try writer.writeAll(reading.read_for);
+            if (reading.finding) |id| {
+                try writer.print(" [F{d}]", .{id});
+            } else {
+                const passage = reading.passage.?;
+                try writer.print(" [S{d}:P{d}] {s}", .{ source.id, passage, source.document.resolve(passage).? });
+            }
         }
     }
 
@@ -1955,4 +2260,151 @@ fn writeReferenceFindings(writer: *std.Io.Writer, source: Source, findings: []co
             try writer.print("\n      [S{d}:P{d}] {s}", .{ item.source, item.passage, original });
         }
     }
+}
+
+test "Expand reports each MUSA request using verified readings or a gap" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const mem = arena.allocator();
+    const question = "我想查几个方面的资料:1. 文件后缀名字, 如果是.mu是不是更好? 2. 我想知道社区代码实例里面有没有错误检查,一般常用的错误检查是什么?因为我注意到musa里面有很多错误检查, 大家一般怎么做的错误检查 3. 如何编译,编译指令是什么?我到哪里查?";
+    const goals = try numberedGoals(mem, question);
+    try std.testing.expectEqual(@as(usize, 3), goals.len);
+    try std.testing.expect(std.mem.startsWith(u8, goals[0], "文件后缀名字"));
+    try std.testing.expect(std.mem.startsWith(u8, goals[1], "我想知道社区代码实例"));
+    try std.testing.expect(std.mem.startsWith(u8, goals[2], "如何编译"));
+    try std.testing.expectEqual(@as(usize, 0), (try numberedGoals(mem, "MUSA 5.2.0 和 PyTorch 2.11.0")).len);
+    try std.testing.expectEqual(@as(usize, 3), (try numberedGoals(mem, "1、后缀；2、错误检查；3、编译")).len);
+
+    const state: ResearchState = .{
+        .goals = goals,
+        .draft = .{ .question = question, .current_understanding = "第一个 MUSA kernel", .needs_sources = true, .branches = &.{} },
+    };
+    // The archive marked this public article Read, but retained no finding.
+    const article = "https://blog.csdn.net/weixin_55064320/article/details/139207738";
+    const guide = "https://docs.mthreads.com/mooreperf/mooreperf-doc-online/musa_compute_sanitizer/historic_version/v1.0.0/user_guide/";
+    var sources = [_]Source{
+        .{
+            .id = 1,
+            .url = article,
+            .title = "使用cmake构建MUSA工程",
+            .document = try evidence.index(mem, "## 简单的 MUSA 程序\n\nThe example compares .mu and .cpp.\n\nFor .cpp it uses `mcc -x musa main.cpp -lmusart -o main`.\n\nA later section describes a multi-file build."),
+            .window_limit = 3,
+            .active_round = 1,
+        },
+        .{
+            .id = 2,
+            .url = guide,
+            .title = "MUSA Compute Sanitizer 用户指南",
+            .document = try evidence.index(mem, "The official example wraps musaMalloc and musaDeviceSynchronize in MUSA_CHECK."),
+        },
+        .{
+            .id = 3,
+            .url = "file:///tmp/nccl/docs/start.cpp",
+            .local_path = "docs/start.cpp",
+            .title = "start.cpp",
+            .document = try evidence.index(mem, "musaDeviceSynchronize();"),
+        },
+    };
+
+    _ = try buildSourceViews(mem, mem, &sources, 2);
+    sources[1].active_round = 2;
+    sources[2].active_round = 2;
+    const views = try buildSourceViews(mem, mem, &sources, 3);
+    try std.testing.expectEqual(@as(usize, 0), views[0].passages.len);
+    const old_finding: ResearchFinding = .{ .question = goals[0], .conclusion = "The example uses .mu.", .evidence = &.{.{ .source = 1, .passage = 2 }} };
+    try std.testing.expectEqualStrings("passage_not_visible", validateFinding(old_finding, views).?.code);
+
+    var readings = [_]Reading{
+        .{ .goal = 1, .source = 1, .passage = 2, .read_for = "比较 .mu 与 .cpp 的编译器识别方式" },
+        .{ .goal = 2, .source = 2, .passage = 1, .read_for = "官方向量示例里的 MUSA_CHECK" },
+        .{ .goal = 3, .source = 1, .passage = 3, .read_for = "查看单文件 .cpp 编译示例和 mcc 参数" },
+    };
+    var report: ExploreReport = .{
+        .outline = &.{},
+        .readings = &readings,
+        .goal_results = &.{
+            .{ .goal = 3 },
+            .{ .goal = 1 },
+            .{ .goal = 2, .gap = "还没有核实社区项目中的错误检查惯例。" },
+        },
+    };
+    try std.testing.expect(validateReport(report, &state, &sources) == null);
+    const wire = try std.json.Stringify.valueAlloc(mem, .{ .report = report }, .{ .emit_null_optional_fields = false });
+    var parsed: ExploreReply = .{};
+    try std.testing.expect(try parseReply(mem, wire, &parsed) == null);
+    try std.testing.expect(validateReport(parsed.report.?, &state, &sources) == null);
+    const reply = try renderExplore(std.testing.allocator, &state, .{ .report = parsed.report.? }, &sources, &.{}, null);
+    defer reply.deinit(std.testing.allocator);
+    const visible = reply.visibleText();
+    var previous: usize = 0;
+    for ([_][]const u8{ goals[0], readings[0].read_for, goals[1], readings[1].read_for, "Unresolved — 还没有核实社区项目", goals[2], readings[2].read_for }) |item| {
+        const offset = std.mem.findPos(u8, visible, previous, item) orelse return error.MissingGoalOrReading;
+        previous = offset + item.len;
+    }
+    const visible_urls = [_][]const u8{ article, guide, article };
+    var visible_links: usize = 0;
+    for (reply.links) |link| {
+        if (link.end > visible.len) continue;
+        try std.testing.expect(visible_links < visible_urls.len);
+        try std.testing.expectEqualStrings(visible_urls[visible_links], link.url);
+        visible_links += 1;
+    }
+    try std.testing.expectEqual(visible_urls.len, visible_links);
+    try std.testing.expect(std.mem.find(u8, reply.archivedText().?, "[S1:P3]") != null);
+
+    readings[0].passage = 4;
+    try std.testing.expectEqualStrings("unread_passage", validateReport(report, &state, &sources).?.code);
+    readings[0].passage = 1;
+    try std.testing.expectEqualStrings("heading_only", validateReport(report, &state, &sources).?.code);
+    readings[0].passage = 2;
+    readings[0].source = 4;
+    try std.testing.expectEqualStrings("unknown_source", validateReport(report, &state, &sources).?.code);
+    readings[0].source = 1;
+    readings[0].finding = 1;
+    readings[0].passage = null;
+    try std.testing.expectEqualStrings("unsupported_source", validateReport(report, &state, &sources).?.code);
+    readings[0].finding = null;
+    readings[0].passage = 2;
+    report.progress = .{ .status = .follow_up, .text = "稍后核实" };
+    try std.testing.expectEqualStrings("incomplete_goals", validateReport(report, &state, &sources).?.code);
+    report.progress = null;
+    report.readings = readings[0..2];
+    try std.testing.expectEqualStrings("missing_goal_evidence", validateReport(report, &state, &sources).?.code);
+    report.readings = &readings;
+    report.goal_results = &.{};
+    try std.testing.expectEqualStrings("missing_goal_result", validateReport(report, &state, &sources).?.code);
+
+    const failure = try renderExplore(std.testing.allocator, &state, .{ .failure = "Research reached its turn limit." }, &sources, &.{}, null);
+    defer failure.deinit(std.testing.allocator);
+    for (goals) |goal| try std.testing.expect(std.mem.find(u8, failure.visibleText(), goal) != null);
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, failure.visibleText(), "Unresolved"));
+}
+
+test "Expand reuses confirmed web aliases and preserves distinct paths" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const mem = arena.allocator();
+    const bare = (try normalizedWebUrl(mem, "HTTPS://DOCS.MTHREADS.COM:443/musa/first_kernel#build")).?;
+    const same = (try normalizedWebUrl(mem, "https://docs.mthreads.com/musa/first_kernel")).?;
+    const slash = (try normalizedWebUrl(mem, "https://docs.mthreads.com/musa/first_kernel/")).?;
+    try std.testing.expectEqualStrings(same, bare);
+    try std.testing.expect(!std.mem.eql(u8, bare, slash));
+
+    var cache: WebReads = .{};
+    // A browser fetch can report the redirect target alongside the original URL.
+    try cache.outcomes.put(mem, bare, .{ .fetched = 1 });
+    try cache.outcomes.put(mem, slash, .{ .fetched = 1 });
+    cache.attempts = 1;
+    try std.testing.expectEqual(@as(usize, 1), cache.reuse(.{ .url = slash, .title = "first kernel" }, &.{}).?.reused);
+    try std.testing.expectEqual(@as(usize, 1), cache.attempts);
+
+    var no_redirect: WebReads = .{};
+    const prior = [_]Candidate{.{
+        .id = 1,
+        .preview = .{ .url = bare, .title = "first kernel", .snippet = "Compile your first MUSA kernel" },
+        .read = .{ .fetched = 1 },
+    }};
+    try std.testing.expect(no_redirect.reuse(.{ .url = slash, .title = "other endpoint", .snippet = "Distinct page" }, &prior) == null);
+    try std.testing.expect(no_redirect.reuse(.{ .url = slash, .title = "first kernel" }, &prior) == null);
+    try std.testing.expectEqual(@as(usize, 1), no_redirect.reuse(.{ .url = slash, .title = "first kernel", .snippet = "Compile your first MUSA kernel" }, &prior).?.reused);
 }
