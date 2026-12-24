@@ -358,7 +358,7 @@ const expand_prompt =
     \\discovery queries should be broad enough to find explanations of the underlying
     \\mechanisms that apply across implementations. Use more specific searches to
     \\check how those mechanisms apply here. Before spending the remaining fetch budget, check whether the search
-    \\material covers the different parts of the plan. If a guide covers just one part,
+    \\material covers the user's requests and proposed topics. If a guide covers just one part,
     \\look for sources that explain the other parts.
     \\After reading, select the direct child topics someone could meaningfully explore
     \\next. Use what you learned to revise, join or split draft branches when needed.
@@ -375,11 +375,11 @@ const expand_prompt =
     \\topic may remain in outline without a reading if you have no suitable source.
     \\{"report":{"outline":[],"goal_results":[{"goal":1},{"goal":2,"gap":"what remains unverified"}],
     \\ "readings":[{"goal":1,"source":1,"passage":42,"read_for":"section and what to look for"}]}}
-    \\A completed goal needs a verified reading of the kind requested. Document what
-    \\is still missing and include useful partial readings. A gap cannot be deferred
+    \\Compare the passages with every part of the user's request, including applicable
+    \\version, scope, and kind of evidence. Keep useful partial readings and describe
+    \\what they leave unverified in the goal's gap. A gap cannot be deferred
     \\as follow_up. For explicit goals, progress is optional. If
     \\review_unresolved_goals is present, use any promising remaining evidence or report the gap.
-    \\Use searches to fill distinct gaps, including actual project examples when asked about practice.
     \\In progress, explain what the research supports and identify any unresolved part.
     \\For example, when findings and branches already exist:
     \\{"report":{"outline":[2,1],"progress":{"status":"answered","text":"what the research supports",
@@ -788,7 +788,7 @@ const ResearchState = struct {
     recalls: usize = 0,
     recall_result: ?RecallResult = null,
     repair: ?Repair = null,
-    goal_review: ?[]const GoalResult = null,
+    goal_review: ?ExploreReport = null,
     local: ?LocalResearch = null,
 
     fn record(self: *ResearchState, arena: std.mem.Allocator, batch: []const RawFinding, views: []const SourceView) !void {
@@ -866,7 +866,10 @@ fn checkShape(comptime T: type, value: std.json.Value, comptime path: []const u8
         },
         .@"struct" => |info| {
             if (value != .object) return wrong;
-            if (unexpectedKey(value, T)) |name| return .{ .code = "UnknownField", .field = name, .reason = "Remove the unknown field in " ++ path ++ "." };
+            // Only plan metadata is advisory. Other action fields remain strict.
+            if (T != ExplorePlan) {
+                if (unexpectedKey(value, T)) |name| return .{ .code = "UnknownField", .field = name, .reason = "Remove the unknown field in " ++ path ++ "." };
+            }
             inline for (info.field_names, info.field_types, info.field_attrs) |name, Field, attrs| {
                 const child_path = path ++ "." ++ name;
                 if (value.object.get(name)) |child| {
@@ -898,7 +901,8 @@ fn parseActionObject(arena: std.mem.Allocator, scanner: *std.json.Scanner, reply
             } else {
                 const value = try std.json.innerParse(std.json.Value, arena, scanner, options);
                 if (checkShape(Action, value, name)) |issue| return issue;
-                @field(reply.*, name) = try std.json.parseFromValueLeaky(Action, arena, value, .{});
+                // checkShape has already rejected unknown fields outside plans.
+                @field(reply.*, name) = try std.json.parseFromValueLeaky(Action, arena, value, .{ .ignore_unknown_fields = true });
             }
             break;
         }
@@ -1111,7 +1115,7 @@ fn numberedGoals(arena: std.mem.Allocator, question: []const u8) ![]const []cons
     if (last.len == 0) return &.{};
     try goals.append(arena, last);
     for (goals.items) |*goal| {
-        if (std.mem.findAny(u8, goal.*, "\r\n") == null) continue;
+        // The input buffer is cleared as soon as the background task starts.
         const line = try arena.dupe(u8, goal.*);
         for (line) |*byte| if (byte.* == '\n' or byte.* == '\r') {
             byte.* = ' ';
@@ -1242,7 +1246,10 @@ fn modelContext(arena: std.mem.Allocator, state: *const ResearchState, views: []
         .search_stop = search_stop,
         .fetch_stop = fetch_stop,
         .repair = state.repair,
-        .review_unresolved_goals = state.goal_review,
+        .review_unresolved_goals = if (state.goal_review) |report| .{
+            .goal_results = report.goal_results,
+            .readings = report.readings,
+        } else null,
         .local = state.local,
     }, .{ .emit_null_optional_fields = false });
 }
@@ -1506,25 +1513,8 @@ fn explore(
         state.record_result = null;
         if (reply.plan != null or reply.revise != null) continue;
         if (reply.report) |report| {
-            if (state.goal_review == null and required_action != .report) {
-                for (report.goal_results) |goal| {
-                    if (goal.gap == null) continue;
-                    const could_search = search_stop == null and research.items.len < max_searches;
-                    const could_read = fetch_stop == null and web_reads.attempts < max_fetches and for (candidates.items) |candidate| {
-                        if (candidate.read == null and !web_reads.outcomes.contains(candidate.preview.url)) break true;
-                    } else false;
-                    const could_inspect = state.inspects < max_inspects and for (sources.items) |source| {
-                        for (source.seen.items) |range| {
-                            if (range.first == 1 and range.last == source.document.passages.len) break;
-                        } else break true;
-                    } else false;
-                    const could_search_local = if (state.local) |local| local.actions_remaining != 0 else false;
-                    if (could_search or could_read or could_inspect or could_search_local)
-                        state.goal_review = report.goal_results;
-                    break;
-                }
-                if (state.goal_review != null) continue;
-            }
+            if (reviewGoalGaps(&state, report, current_turn, sources.items, candidates.items, &web_reads, fetch_backend != null and fetch_stop == null))
+                continue;
             const limit: ?[]const u8 = if (required_action == .report and round >= turn_limit - 1)
                 "Research reached the model turn limit."
             else if (web_reads.attempts == max_fetches)
@@ -1692,6 +1682,28 @@ fn explore(
 
 fn isParagraph(value: []const u8) bool {
     return std.mem.trim(u8, value, " \t\r\n").len != 0 and std.mem.findAny(u8, value, "\r\n") == null;
+}
+
+fn reviewGoalGaps(state: *ResearchState, report: ExploreReport, turn: Turn, sources: []const Source, candidates: []const Candidate, web_reads: *const WebReads, can_fetch: bool) bool {
+    if (state.goal_review != null or turn.required == .report) return false;
+    for (report.goal_results) |goal| {
+        if (goal.gap != null) break;
+    } else return false;
+
+    const fetches_remain = can_fetch and web_reads.attempts < max_fetches;
+    const could_search = fetches_remain and turn.can_search and turn.research.len < max_searches;
+    const could_read = fetches_remain and for (candidates) |candidate| {
+        if (candidate.read == null and !web_reads.outcomes.contains(candidate.preview.url)) break true;
+    } else false;
+    const could_inspect = state.inspects < max_inspects and for (sources) |source| {
+        for (source.seen.items) |range| {
+            if (range.first == 1 and range.last == source.document.passages.len) break;
+        } else break true;
+    } else false;
+    const could_search_local = if (state.local) |local| local.actions_remaining != 0 else false;
+    if (!(could_search or could_read or could_inspect or could_search_local)) return false;
+    state.goal_review = report;
+    return true;
 }
 
 fn validatePlan(plan: ExplorePlan) ?ExploreProblem {
@@ -2048,8 +2060,16 @@ fn writeTopic(
     if (number != 1) try writer.writeAll("\n\n");
     try writer.print("{d}. {s}", .{ number, std.mem.trim(u8, title, " \t") });
     var shown: std.StaticBitSet(max_sources) = .empty;
-    for (readings) |reading| {
-        if (reading.branch != location.branch or reading.goal != location.goal or shown.isSet(reading.source - 1)) continue;
+    reading_loop: for (readings, 0..) |reading, i| {
+        if (reading.branch != location.branch or reading.goal != location.goal) continue;
+        if (shown.isSet(reading.source - 1)) {
+            if (location.goal == null) continue;
+            // A goal can have different requirements covered by different passages.
+            for (readings[0..i]) |prior| {
+                if (prior.goal == reading.goal and prior.source == reading.source and prior.anchor(findings) == reading.anchor(findings))
+                    continue :reading_loop;
+            }
+        }
         shown.set(reading.source - 1);
         const source = sources[reading.source - 1];
         const label = std.mem.trim(u8, reading.read_for, " \t");
@@ -2260,6 +2280,53 @@ fn writeReferenceFindings(writer: *std.Io.Writer, source: Source, findings: []co
             try writer.print("\n      [S{d}:P{d}] {s}", .{ item.source, item.passage, original });
         }
     }
+}
+
+test "Expand keeps submitted goals and accepts extra plan metadata" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const mem = arena.allocator();
+
+    var input_buffer = "1. Check 2026 fares. 2. Find a bicycle policy.".*;
+    const goals = try numberedGoals(mem, &input_buffer);
+    @memset(&input_buffer, 0xaa);
+    try std.testing.expectEqualStrings("Check 2026 fares.", goals[0]);
+    try std.testing.expectEqualStrings("Find a bicycle policy.", goals[1]);
+
+    var state: ResearchState = .{ .goals = goals };
+    var action: ExploreReply = .{};
+    const plan =
+        \\{"plan":{"question":"Ferry rules","current_understanding":"2026 season",
+        \\ "needs_sources":true,"branches":[],"goal_requirements_note":"two parts"}}
+    ;
+    try std.testing.expect(try applyAction(mem, &state, &.{}, .{ .required = .plan }, plan, &action) == null);
+    try std.testing.expectEqualStrings("Ferry rules", state.draft.?.question);
+    try std.testing.expectEqual(@as(usize, 2), state.goals.len);
+
+    const invalid_plan =
+        \\{"plan":{"question":"Ferry rules","current_understanding":"2026 season",
+        \\ "needs_sources":"true","branches":[],"goal_requirements_note":"two parts"}}
+    ;
+    action = .{};
+    try std.testing.expectEqualStrings("invalid_type", (try parseReply(mem, invalid_plan, &action)).?.code);
+    action = .{};
+    try std.testing.expectEqualStrings("UnknownField", (try parseReply(mem,
+        \\{"report":{"outline":[],"goal_results":[{"goal":1,"coverage":[]}]}}
+    , &action)).?.code);
+}
+
+test "Expand reviews a partial report when a candidate can still be read" {
+    var state: ResearchState = .{};
+    const partial: ExploreReport = .{ .goal_results = &.{.{ .goal = 1, .gap = "Only the prior season's policy was verified." }} };
+    const complete: ExploreReport = .{ .goal_results = &.{.{ .goal = 1 }} };
+    const unread: Candidate = .{ .id = 1, .preview = .{ .title = "Official fares", .url = "https://example.org/fares" } };
+    const spent_searches: [max_searches]ResearchTurn = @splat(.{ .search = .{ .intent = .verify, .question = "Fares", .query = "official fares" } });
+    const turn: Turn = .{ .can_search = true, .research = &spent_searches };
+    try std.testing.expect(!reviewGoalGaps(&state, complete, turn, &.{}, &.{unread}, &.{}, true));
+    try std.testing.expect(!reviewGoalGaps(&state, partial, turn, &.{}, &.{unread}, &.{ .attempts = max_fetches }, true));
+    try std.testing.expect(!reviewGoalGaps(&state, partial, .{ .can_search = true }, &.{}, &.{unread}, &.{}, false));
+    try std.testing.expect(reviewGoalGaps(&state, partial, turn, &.{}, &.{unread}, &.{}, true));
+    try std.testing.expect(!reviewGoalGaps(&state, partial, turn, &.{}, &.{unread}, &.{}, true));
 }
 
 test "Expand reports each MUSA request using verified readings or a gap" {
