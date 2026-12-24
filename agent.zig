@@ -670,6 +670,27 @@ const ExploreReport = struct {
     outline: ?[]const usize = null,
     readings: []const Reading = &.{},
     goal_results: []const GoalResult = &.{},
+
+    fn hasGoalGaps(self: ExploreReport) bool {
+        for (self.goal_results) |result| {
+            if (result.gap != null) return true;
+        }
+        return false;
+    }
+};
+
+const ReviewedReport = struct { draft: ExplorePlan, report: ExploreReport };
+
+const ExploreOutcome = union(enum) {
+    report: ExploreReport,
+    failure: []const u8,
+
+    fn verifiedReport(self: ExploreOutcome, review: ?ReviewedReport) ?ExploreReport {
+        return switch (self) {
+            .report => |report| report,
+            .failure => if (review) |saved| saved.report else null,
+        };
+    }
 };
 
 const ExploreInspect = struct { source: usize, from: usize };
@@ -788,8 +809,23 @@ const ResearchState = struct {
     recalls: usize = 0,
     recall_result: ?RecallResult = null,
     repair: ?Repair = null,
-    goal_review: ?ExploreReport = null,
+    goal_review: ?ReviewedReport = null,
     local: ?LocalResearch = null,
+
+    fn retryAction(self: *ResearchState, content: []const u8, problem: ExploreProblem, required: ?RequiredAction, attempted_report: bool, has_sources: bool) bool {
+        const retrying = self.repair != null;
+        if (self.repair) |previous| {
+            // If research cannot continue, give the material already read one report attempt.
+            if (previous.report_only or required != null or attempted_report or self.goal_review != null or !has_sources)
+                return false;
+        }
+        self.repair = .{
+            .previous_reply = content,
+            .problem = problem,
+            .report_only = retrying or (attempted_report and self.draft != null and required != .discover and self.goals.len == 0),
+        };
+        return true;
+    }
 
     fn record(self: *ResearchState, arena: std.mem.Allocator, batch: []const RawFinding, views: []const SourceView) !void {
         var accepted: std.ArrayList(RecordResult.Accepted) = .empty;
@@ -866,8 +902,8 @@ fn checkShape(comptime T: type, value: std.json.Value, comptime path: []const u8
         },
         .@"struct" => |info| {
             if (value != .object) return wrong;
-            // Only plan metadata is advisory. Other action fields remain strict.
-            if (T != ExplorePlan) {
+            // Plans and goal summaries can carry unused metadata. Evidence and actions stay strict.
+            if (T != ExplorePlan and T != GoalResult) {
                 if (unexpectedKey(value, T)) |name| return .{ .code = "UnknownField", .field = name, .reason = "Remove the unknown field in " ++ path ++ "." };
             }
             inline for (info.field_names, info.field_types, info.field_attrs) |name, Field, attrs| {
@@ -901,7 +937,7 @@ fn parseActionObject(arena: std.mem.Allocator, scanner: *std.json.Scanner, reply
             } else {
                 const value = try std.json.innerParse(std.json.Value, arena, scanner, options);
                 if (checkShape(Action, value, name)) |issue| return issue;
-                // checkShape has already rejected unknown fields outside plans.
+                // checkShape allows extra fields only in plans and goal summaries.
                 @field(reply.*, name) = try std.json.parseFromValueLeaky(Action, arena, value, .{ .ignore_unknown_fields = true });
             }
             break;
@@ -1246,9 +1282,9 @@ fn modelContext(arena: std.mem.Allocator, state: *const ResearchState, views: []
         .search_stop = search_stop,
         .fetch_stop = fetch_stop,
         .repair = state.repair,
-        .review_unresolved_goals = if (state.goal_review) |report| .{
-            .goal_results = report.goal_results,
-            .readings = report.readings,
+        .review_unresolved_goals = if (state.goal_review) |review| .{
+            .goal_results = review.report.goal_results,
+            .readings = review.report.readings,
         } else null,
         .local = state.local,
     }, .{ .emit_null_optional_fields = false });
@@ -1379,6 +1415,7 @@ fn explore(
     var web_reads: WebReads = .{};
     var research: std.ArrayList(ResearchTurn) = .empty;
     var completed_report: ?ExploreReport = null;
+    var returned_partial = false;
     var last_round: usize = 0;
     defer if (config.agent.trace) {
         var local_count: usize = 0;
@@ -1389,7 +1426,7 @@ fn explore(
         traceEvent(io, .{
             .event = "explore_result",
             .round = last_round,
-            .status = if (completed_report != null) "report" else "ended_without_report",
+            .status = if (returned_partial) "partial_report" else if (completed_report != null) "report" else "ended_without_report",
             .mode = "expand",
             .revised = revision != null or state.revisions.items.len != 0,
             .branches = if (completed_report) |report| report.outline.?.len else 0,
@@ -1407,7 +1444,8 @@ fn explore(
     // Research turns keep slices into the candidate list.
     try candidates.ensureTotalCapacity(temp, max_searches * candidates_per_search);
     const turn_limit: usize = if (local_enabled) max_model_turns + 2 * max_local_actions else max_model_turns;
-    for (1..turn_limit + 1) |round| {
+    var source_stop: ?[]const u8 = null;
+    const outcome: ExploreOutcome = for (1..turn_limit + 1) |round| {
         last_round = round;
         // Only the parsed response, documents and committed state survive a turn.
         var request_arena = std.heap.ArenaAllocator.init(allocator);
@@ -1439,7 +1477,7 @@ fn explore(
             if (err == error.Canceled or err == error.OutOfMemory) return err;
             if (config.agent.trace) traceEvent(io, .{ .event = "chat_error", .round = round, .reason = @errorName(err) });
             const message = try std.fmt.allocPrint(temp, "Research failed while requesting a model reply ({s}).", .{@errorName(err)});
-            return renderExplore(allocator, &state, .{ .failure = message }, sources.items, candidates.items, null);
+            break .{ .failure = message };
         };
         const chat_ms = chat_start.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
         const chat = std.json.parseFromSliceLeaky(ChatResponse, temp, chat_body, .{
@@ -1447,7 +1485,7 @@ fn explore(
             .allocate = .alloc_always,
         }) catch |err| {
             if (err == error.OutOfMemory) return err;
-            return renderExplore(allocator, &state, .{ .failure = "The model service returned an invalid response." }, sources.items, candidates.items, null);
+            break .{ .failure = "The model service returned an invalid response." };
         };
         if (config.agent.trace) traceEvent(io, .{
             .event = "chat_response",
@@ -1461,9 +1499,9 @@ fn explore(
             .elapsed_ms = chat_ms,
         });
         if (chat.choices.len == 0)
-            return renderExplore(allocator, &state, .{ .failure = "The model service returned an empty response." }, sources.items, candidates.items, null);
+            break .{ .failure = "The model service returned an empty response." };
         if (std.mem.eql(u8, chat.choices[0].finish_reason orelse "", "length"))
-            return renderExplore(allocator, &state, .{ .failure = "Research reached the model output limit." }, sources.items, candidates.items, null);
+            break .{ .failure = "Research reached the model output limit." };
         const content = chat.choices[0].message.content orelse "";
         var reply: ExploreReply = .{};
         const previous_count = state.findings.items.len;
@@ -1497,14 +1535,15 @@ fn explore(
             .previous_findings = previous_count,
         });
         if (problem) |issue| {
-            if (state.repair != null) {
-                const message = try std.fmt.allocPrint(temp, "Research failed after retry ({s}, {f}).\n{s}", .{
-                    issue.code, std.zig.fmtString(issue.field orelse "action"), issue.reason,
-                });
-                return renderExplore(allocator, &state, .{ .failure = message }, sources.items, candidates.items, null);
+            const retrying = state.repair != null;
+            if (state.retryAction(content, issue, required_action, reply.report != null, sources.items.len != 0)) {
+                if (retrying) source_stop = "Further research stopped after consecutive action errors.";
+                continue;
             }
-            state.repair = .{ .previous_reply = content, .problem = issue, .report_only = reply.report != null and state.draft != null and required_action != .discover and state.goals.len == 0 };
-            continue;
+            const message = try std.fmt.allocPrint(temp, "Research failed after retry ({s}, {f}).\n{s}", .{
+                issue.code, std.zig.fmtString(issue.field orelse "action"), issue.reason,
+            });
+            break .{ .failure = message };
         }
         state.repair = null;
         if (reply.recall != null) continue;
@@ -1523,9 +1562,8 @@ fn explore(
                 "Web search limit reached."
             else
                 null;
-            const result = try renderExplore(allocator, &state, .{ .report = report }, sources.items, candidates.items, search_stop orelse fetch_stop orelse limit);
-            completed_report = report;
-            return result;
+            source_stop = source_stop orelse search_stop orelse fetch_stop orelse limit;
+            break .{ .report = report };
         }
 
         if (reply.list_local != null or reply.search_local != null or reply.read_local != null) {
@@ -1676,8 +1714,11 @@ fn explore(
             try web_reads.outcomes.put(temp, url, outcome);
             candidate.read = outcome;
         }
-    }
-    return renderExplore(allocator, &state, .{ .failure = "Research reached its turn limit without a valid result." }, sources.items, candidates.items, null);
+    } else .{ .failure = "Research reached its turn limit without a valid result." };
+    const result = try renderExplore(allocator, &state, outcome, sources.items, candidates.items, source_stop);
+    completed_report = outcome.verifiedReport(state.goal_review);
+    returned_partial = outcome == .failure and completed_report != null;
+    return result;
 }
 
 fn isParagraph(value: []const u8) bool {
@@ -1685,10 +1726,7 @@ fn isParagraph(value: []const u8) bool {
 }
 
 fn reviewGoalGaps(state: *ResearchState, report: ExploreReport, turn: Turn, sources: []const Source, candidates: []const Candidate, web_reads: *const WebReads, can_fetch: bool) bool {
-    if (state.goal_review != null or turn.required == .report) return false;
-    for (report.goal_results) |goal| {
-        if (goal.gap != null) break;
-    } else return false;
+    if (state.goal_review != null or turn.required == .report or !report.hasGoalGaps()) return false;
 
     const fetches_remain = can_fetch and web_reads.attempts < max_fetches;
     const could_search = fetches_remain and turn.can_search and turn.research.len < max_searches;
@@ -1702,7 +1740,7 @@ fn reviewGoalGaps(state: *ResearchState, report: ExploreReport, turn: Turn, sour
     } else false;
     const could_search_local = if (state.local) |local| local.actions_remaining != 0 else false;
     if (!(could_search or could_read or could_inspect or could_search_local)) return false;
-    state.goal_review = report;
+    state.goal_review = .{ .draft = state.draft.?, .report = report };
     return true;
 }
 
@@ -1786,8 +1824,21 @@ fn validateReport(report: ExploreReport, state: *const ResearchState, sources: [
             return .{ .code = "unknown_source", .field = "readings.source", .index = i, .reason = "Use a source whose text was opened, rather than a search candidate." };
         if ((reading.finding == null) == (reading.passage == null))
             return .{ .code = "missing_reading_evidence", .field = "readings", .index = i, .reason = "Supply either a finding or a source passage." };
-        const passage = reading.anchor(findings) orelse
-            return .{ .code = "unsupported_source", .field = "readings.finding", .index = i, .reason = "Use an accepted finding supported by this source." };
+        const passage = reading.anchor(findings) orelse {
+            const id = reading.finding.?;
+            const unknown = id == 0 or id > findings.len;
+            return .{
+                .code = if (unknown) "unknown_finding" else "unsupported_source",
+                .field = "readings.finding",
+                .index = i,
+                .finding_id = id,
+                .source = reading.source,
+                .reason = if (unknown)
+                    "Use an accepted finding ID or cite a shown body passage."
+                else
+                    "For this finding use a source in its evidence, or cite a shown body passage from the intended source.",
+            };
+        };
         if (reading.passage != null) {
             const source = sources[reading.source - 1];
             for (source.seen.items) |range| {
@@ -1824,10 +1875,6 @@ fn validateGoals(goals: []const []const u8, report: ExploreReport) ?ExploreProbl
         if (result.gap) |gap| {
             if (!isParagraph(gap))
                 return .{ .code = "invalid_gap", .field = "goal_results.gap", .index = i + 1, .reason = "State specifically what remains unresolved." };
-            if (report.progress) |progress| {
-                if (progress.status != .open)
-                    return .{ .code = "incomplete_goals", .field = "progress.status", .reason = "An unresolved request requires open progress or no progress field." };
-            }
         } else {
             for (report.readings) |reading| {
                 if (reading.goal == result.goal) break;
@@ -1856,7 +1903,7 @@ fn applyAction(arena: std.mem.Allocator, state: *ResearchState, sources: []Sourc
     if (turn.required) |required| switch (required) {
         .plan => if (reply.plan == null) return .{ .code = "plan_required", .field = "plan", .reason = "Propose a draft before discovery." },
         .discover => if (reply.search == null or reply.search.?.intent != .discover) return .{ .code = "discovery_required", .field = "search.intent", .reason = "Return a discovery search for the draft." },
-        .report => if (reply.report == null) return .{ .code = "report_required", .field = "report", .reason = "Finish with a report based on the accepted findings." },
+        .report => if (reply.report == null) return .{ .code = "report_required", .field = "report", .reason = "Finish with a report using verified readings or accepted findings. State any remaining gaps." },
     };
     if (reply.plan) |plan| {
         if (state.draft != null) return .{ .code = "existing_plan", .field = "plan", .reason = "Use revise to update the draft and continue, or revision inside report when finishing." };
@@ -1867,8 +1914,12 @@ fn applyAction(arena: std.mem.Allocator, state: *ResearchState, sources: []Sourc
         if (validateRevision(revision, state.findings.items.len)) |issue| return issue;
         try state.revisions.append(arena, revision);
         state.draft = revision.plan;
-    } else if (reply.report) |report| {
-        return validateReport(report, state, sources);
+    } else if (reply.report) |*report| {
+        // A goal's gap takes precedence over a contradictory optional summary.
+        if (report.progress) |progress| {
+            if (progress.status != .open and report.hasGoalGaps()) report.progress = null;
+        }
+        return validateReport(report.*, state, sources);
     } else if (reply.recall) |request| {
         if (state.recalls >= max_recalls)
             return .{ .code = "recall_limit", .field = "recall", .reason = "No history reads remain. Continue with the context already provided." };
@@ -1939,23 +1990,22 @@ fn applyAction(arena: std.mem.Allocator, state: *ResearchState, sources: []Sourc
 fn renderExplore(
     allocator: std.mem.Allocator,
     state: *const ResearchState,
-    outcome: union(enum) { report: ExploreReport, failure: []const u8 },
+    outcome: ExploreOutcome,
     sources: []const Source,
     candidates: []const Candidate,
     source_stop: ?[]const u8,
 ) !Reply {
-    const report: ExploreReport = switch (outcome) {
-        .report => |report| report,
-        .failure => .{},
-    };
-    const draft = state.draft orelse switch (outcome) {
+    const review = if (outcome == .failure) state.goal_review else null;
+    const verified = outcome.verifiedReport(review);
+    const report = verified orelse ExploreReport{};
+    const draft = if (review) |saved| saved.draft else state.draft orelse switch (outcome) {
         .failure => |message| return renderFailure(allocator, state.goals, message),
         .report => return error.MissingResearchPlan,
     };
     const plan = if (report.revision) |revision| revision.plan else draft;
     var draft_order: std.ArrayList(usize) = .empty;
     defer draft_order.deinit(allocator);
-    const order = if (outcome == .report) report.outline.? else order: {
+    const order = if (verified != null) report.outline.? else order: {
         // Preserve the suggested starting point when archiving a failed run.
         if (plan.start_here) |id| try draft_order.append(allocator, id);
         for (1..plan.branches.len + 1) |id| {
@@ -1971,9 +2021,11 @@ fn renderExplore(
         for (links.items) |link| allocator.free(link.url);
         links.deinit(allocator);
     }
-    switch (outcome) {
-        .report => try writeOverview(allocator, &out, &links, state, plan, order, report, sources, source_stop),
-        .failure => |message| try writeResearchFailure(&out.writer, state.goals, message),
+    if (verified != null) {
+        try writeOverview(allocator, &out, &links, state, plan, order, report, sources, source_stop);
+        if (review != null) try out.writer.print("\n\nShowing the verified partial report from this run.\n{s}", .{outcome.failure});
+    } else {
+        try writeResearchFailure(&out.writer, state.goals, outcome.failure);
     }
     try out.writer.writeAll(Reply.archive_boundary);
     if (outcome == .failure) try out.writer.print("Incomplete research\n{s}\n\n", .{outcome.failure});
@@ -2311,12 +2363,56 @@ test "Expand keeps submitted goals and accepts extra plan metadata" {
     try std.testing.expectEqualStrings("invalid_type", (try parseReply(mem, invalid_plan, &action)).?.code);
     action = .{};
     try std.testing.expectEqualStrings("UnknownField", (try parseReply(mem,
-        \\{"report":{"outline":[],"goal_results":[{"goal":1,"coverage":[]}]}}
+        \\{"report":{"outline":[],"readings":[{"source":1,"passage":1,"read_for":"Fare","url":"https://example.org/not-read"}]}}
+    , &action)).?.code);
+}
+
+test "Expand reports verified readings when an optional summary disagrees with a gap" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const mem = arena.allocator();
+    var state: ResearchState = .{
+        .goals = &.{ "Find official fares", "Find observed counts" },
+        .draft = .{ .question = "Ferry service", .current_understanding = "The 2026 season", .needs_sources = true, .branches = &.{} },
+    };
+    var sources = [_]Source{.{
+        .id = 1,
+        .url = "https://example.org/2026-fares",
+        .title = "Official fares",
+        .document = try evidence.index(mem, "The 2026 adult fare is five credits."),
+    }};
+    _ = try buildSourceViews(mem, mem, &sources, 1);
+
+    const wire =
+        \\{"report":{"outline":[],"goal_results":[{"goal":1,"findings":[999]},
+        \\ {"goal":2,"gap":"No observed counts were verified."}],
+        \\ "progress":{"status":"answered","text":"Every goal is complete."},
+        \\ "readings":[{"goal":1,"source":1,"passage":1,"read_for":"Official adult fare"}]}}
+    ;
+    var action: ExploreReply = .{};
+    try std.testing.expect(try applyAction(mem, &state, &sources, .{ .required = .report }, wire, &action) == null);
+    var report = action.report.?;
+    try std.testing.expect(report.progress == null);
+    const reply = try renderExplore(std.testing.allocator, &state, .{ .report = report }, &sources, &.{}, "Web reading limit reached.");
+    defer reply.deinit(std.testing.allocator);
+    try std.testing.expect(std.mem.find(u8, reply.visibleText(), "Official adult fare") != null);
+    try std.testing.expect(std.mem.find(u8, reply.visibleText(), "No observed counts were verified.") != null);
+    try std.testing.expect(std.mem.find(u8, reply.archivedText().?, "Every goal is complete.") == null);
+    try std.testing.expect(std.mem.find(u8, reply.archivedText().?, "999") == null);
+    try std.testing.expectEqualStrings(sources[0].url, reply.links[0].url);
+
+    report.readings = &.{.{ .goal = 1, .source = 2, .passage = 1, .read_for = "Unread candidate" }};
+    try std.testing.expectEqualStrings("unknown_source", validateReport(report, &state, &sources).?.code);
+    action = .{};
+    try std.testing.expectEqualStrings("invalid_type", (try parseReply(mem,
+        \\{"report":{"outline":[],"goal_results":[{"goal":"1","findings":[1]}]}}
     , &action)).?.code);
 }
 
 test "Expand reviews a partial report when a candidate can still be read" {
-    var state: ResearchState = .{};
+    var state: ResearchState = .{
+        .draft = .{ .question = "Fares", .current_understanding = "The current season", .needs_sources = true, .branches = &.{} },
+    };
     const partial: ExploreReport = .{ .goal_results = &.{.{ .goal = 1, .gap = "Only the prior season's policy was verified." }} };
     const complete: ExploreReport = .{ .goal_results = &.{.{ .goal = 1 }} };
     const unread: Candidate = .{ .id = 1, .preview = .{ .title = "Official fares", .url = "https://example.org/fares" } };
@@ -2327,6 +2423,127 @@ test "Expand reviews a partial report when a candidate can still be read" {
     try std.testing.expect(!reviewGoalGaps(&state, partial, .{ .can_search = true }, &.{}, &.{unread}, &.{}, false));
     try std.testing.expect(reviewGoalGaps(&state, partial, turn, &.{}, &.{unread}, &.{}, true));
     try std.testing.expect(!reviewGoalGaps(&state, partial, turn, &.{}, &.{unread}, &.{}, true));
+}
+
+test "Expand gives read material one report attempt after two invalid tool replies" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const mem = arena.allocator();
+    var state: ResearchState = .{
+        .goals = &.{ "Find the official fare", "Find project evidence" },
+        .draft = .{ .question = "Ferry service", .current_understanding = "Current fares and observed counts", .needs_sources = true, .branches = &.{} },
+    };
+    var sources = [_]Source{.{
+        .id = 1,
+        .url = "https://example.org/fares",
+        .title = "Ferry fares",
+        .document = try evidence.index(mem, "The adult fare is five credits."),
+    }};
+    const views = try buildSourceViews(mem, mem, &sources, 1);
+    const bad_action = "{\"inspect\":[1,2]}";
+    for (0..2) |i| {
+        var reply: ExploreReply = .{};
+        const issue = (try applyAction(mem, &state, &sources, .{ .views = views }, bad_action, &reply)).?;
+        try std.testing.expectEqualStrings("invalid_type", issue.code);
+        try std.testing.expectEqualStrings("inspect", issue.field.?);
+        try std.testing.expect(state.retryAction(bad_action, issue, null, false, true));
+        try std.testing.expectEqual(i == 1, state.repair.?.report_only);
+    }
+    var reply: ExploreReply = .{};
+    const retry_issue = (try applyAction(mem, &state, &sources, .{ .required = .report }, bad_action, &reply)).?;
+    try std.testing.expect(!state.retryAction(bad_action, retry_issue, .report, false, true));
+
+    const partial =
+        \\{"report":{"outline":[],"goal_results":[{"goal":1},{"goal":2,"gap":"No project records were verified."}],
+        \\ "readings":[{"goal":1,"source":1,"passage":1,"read_for":"Official fare"}]}}
+    ;
+    reply = .{};
+    try std.testing.expect(try applyAction(mem, &state, &sources, .{ .required = .report }, partial, &reply) == null);
+    try std.testing.expectEqual(@as(usize, 0), state.findings.items.len);
+    try std.testing.expect(!reviewGoalGaps(&state, reply.report.?, .{ .required = .report, .can_search = true }, &sources, &.{}, &.{}, true));
+
+    var no_evidence: ResearchState = .{};
+    try std.testing.expect(no_evidence.retryAction(bad_action, retry_issue, .plan, false, false));
+    try std.testing.expect(!no_evidence.retryAction(bad_action, retry_issue, .plan, false, false));
+}
+
+test "Expand returns the verified report after two rejected reports during review" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const mem = arena.allocator();
+    var state: ResearchState = .{
+        .goals = &.{ "Find official fares", "Find observation counts" },
+        .draft = .{
+            .question = "Ferry service",
+            .current_understanding = "The 2026 season",
+            .needs_sources = true,
+            .branches = &.{.{ .title = "Observed trips", .why = "Compare ferry service with field data." }},
+            .start_here = 1,
+        },
+    };
+    var sources = [_]Source{
+        .{ .id = 1, .url = "https://example.org/fares", .title = "Official fares", .document = try evidence.index(mem, "Adult fare is five credits.") },
+        .{ .id = 2, .url = "https://example.org/counts", .title = "Field counts", .document = try evidence.index(mem, "Observers counted 17 ferries.") },
+    };
+    const initial_views = try buildSourceViews(mem, mem, sources[0..1], 1);
+    var reply: ExploreReply = .{};
+    try std.testing.expect(try applyAction(mem, &state, sources[0..1], .{ .views = initial_views },
+        \\{"record":[{"question":"Official fare","conclusion":"Adult fare is five credits.","evidence":[{"source":1,"passage":1}]}]}
+    , &reply) == null);
+    try std.testing.expectEqual(@as(usize, 1), state.findings.items.len);
+
+    reply = .{};
+    try std.testing.expect(try applyAction(mem, &state, sources[0..1], .{},
+        \\{"report":{"outline":[1],"goal_results":[{"goal":1},{"goal":2,"gap":"No counts verified yet."}],
+        \\ "readings":[{"goal":1,"source":1,"finding":1,"read_for":"The official fare"}]}}
+    , &reply) == null);
+    const candidate: Candidate = .{ .id = 1, .preview = .{ .title = "Field counts", .url = sources[1].url } };
+    const turn: Turn = .{ .candidate_count = 1 };
+    try std.testing.expect(reviewGoalGaps(&state, reply.report.?, turn, sources[0..1], &.{candidate}, &.{}, true));
+    reply = .{};
+    try std.testing.expect(try applyAction(mem, &state, sources[0..1], turn, "{\"read\":[1]}", &reply) == null);
+    _ = try buildSourceViews(mem, mem, &sources, 2);
+    reply = .{};
+    try std.testing.expect(try applyAction(mem, &state, &sources, .{},
+        \\{"revise":{"plan":{"question":"Ferry service","current_understanding":"Opened field counts",
+        \\ "needs_sources":true,"branches":[]},"why":"The counts can be read directly.","findings":[]}}
+    , &reply) == null);
+
+    const invalid =
+        \\{"report":{"outline":[],"goal_results":[{"goal":1},{"goal":2}],
+        \\ "readings":[{"goal":1,"source":2,"finding":1,"read_for":"A mismatched citation"},
+        \\ {"goal":2,"source":2,"passage":1,"read_for":"The observed counts"}]}}
+    ;
+    for (0..2) |_| {
+        reply = .{};
+        const problem = (try applyAction(mem, &state, &sources, .{}, invalid, &reply)).?;
+        try std.testing.expectEqualStrings("unsupported_source", problem.code);
+        try std.testing.expectEqual(@as(?usize, 1), problem.finding_id);
+        try std.testing.expectEqual(@as(?usize, 2), problem.source);
+        state.repair = .{ .previous_reply = invalid, .problem = problem, .report_only = false };
+    }
+
+    const partial = try renderExplore(std.testing.allocator, &state, .{ .failure = "Research failed after retry (unsupported_source)." }, &sources, &.{}, null);
+    defer partial.deinit(std.testing.allocator);
+    const visible = partial.visibleText();
+    for ([_][]const u8{ "The official fare", "No counts verified yet.", "Observed trips", "verified partial report", "unsupported_source" }) |item| {
+        try std.testing.expect(std.mem.find(u8, visible, item) != null);
+    }
+    try std.testing.expect(std.mem.find(u8, visible, "A mismatched citation") == null);
+    try std.testing.expect(std.mem.find(u8, visible, "The observed counts") == null);
+    try std.testing.expectEqualStrings(sources[0].url, partial.links[0].url);
+
+    reply = .{};
+    try std.testing.expect(try applyAction(mem, &state, &sources, .{},
+        \\{"report":{"outline":[],"goal_results":[{"goal":1},{"goal":2}],
+        \\ "readings":[{"goal":1,"source":1,"finding":1,"read_for":"The official fare"},
+        \\ {"goal":2,"source":2,"passage":1,"read_for":"The observed counts"}]}}
+    , &reply) == null);
+    const full = try renderExplore(std.testing.allocator, &state, .{ .report = reply.report.? }, &sources, &.{}, null);
+    defer full.deinit(std.testing.allocator);
+    try std.testing.expect(std.mem.find(u8, full.visibleText(), "The observed counts") != null);
+    try std.testing.expect(std.mem.find(u8, full.visibleText(), "Unresolved") == null);
+    try std.testing.expect(std.mem.find(u8, full.visibleText(), "verified partial report") == null);
 }
 
 test "Expand reports each MUSA request using verified readings or a gap" {
@@ -2429,12 +2646,9 @@ test "Expand reports each MUSA request using verified readings or a gap" {
     readings[0].source = 1;
     readings[0].finding = 1;
     readings[0].passage = null;
-    try std.testing.expectEqualStrings("unsupported_source", validateReport(report, &state, &sources).?.code);
+    try std.testing.expectEqualStrings("unknown_finding", validateReport(report, &state, &sources).?.code);
     readings[0].finding = null;
     readings[0].passage = 2;
-    report.progress = .{ .status = .follow_up, .text = "稍后核实" };
-    try std.testing.expectEqualStrings("incomplete_goals", validateReport(report, &state, &sources).?.code);
-    report.progress = null;
     report.readings = readings[0..2];
     try std.testing.expectEqualStrings("missing_goal_evidence", validateReport(report, &state, &sources).?.code);
     report.readings = &readings;
