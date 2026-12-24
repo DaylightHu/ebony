@@ -6,6 +6,7 @@ const mode = @import("mode.zig");
 const input = @import("input.zig");
 const text = @import("text.zig");
 const storage = @import("storage.zig");
+const chat_history = @import("chat_history.zig");
 
 const Node = graph.Node;
 const Canvas = @import("canvas.zig").Canvas;
@@ -30,7 +31,7 @@ fn processKeyPress(
     editMessage: *[]const u8,
     geometry: *graph.GeometryRevision,
     sessions: *agent.Sessions,
-    save_needed: *bool,
+    changes: *agent.Changes,
     agent_view: *?AgentView,
     io: std.Io,
     ws: std.posix.winsize,
@@ -55,7 +56,7 @@ fn processKeyPress(
             activeNode.* orelse return false;
         agent_view.* = .{
             .node = node,
-            .state = try sessions.open(allocator, node),
+            .state = try sessions.open(allocator, node, .expand),
             .return_mode = currentMode.*,
         };
         mode.changeMode(currentMode, .agent);
@@ -235,15 +236,24 @@ fn processKeyPress(
         .agent => {
             const view = agent_view.*.?;
             const agentState = view.state;
+            if (key == 0x05) { // Ctrl+E switches between Expand and Chat.
+                const next: agent.PanelMode = if (agentState.mode == .expand) .chat else .expand;
+                agent_view.*.?.state = sessions.open(allocator, view.node, next) catch |err| {
+                    editMessage.* = @errorName(err);
+                    return false;
+                };
+                return false;
+            }
             if (key == 0x07 or key == 0x12) { // Ctrl+G returns; Ctrl+R returns with the typed takeaway.
+                if (key == 0x12 and agentState.mode == .chat) return false;
                 const parent = @constCast(view.node.parent orelse return false);
-                const parent_state = try sessions.open(allocator, parent);
+                const parent_state = try sessions.open(allocator, parent, agentState.mode);
                 if (key == 0x12) {
                     const takeaway = std.mem.trim(u8, agentState.question.items, " \t\r\n");
                     if (takeaway.len == 0) return false;
                     try parent_state.receiveTakeaway(allocator, graph.getTitle(view.node), takeaway);
                     agentState.question.clearRetainingCapacity();
-                    save_needed.* = true;
+                    changes.expand = true;
                 }
                 canvas.cursor = parent.pos;
                 if (view.return_mode != .graph) {
@@ -260,10 +270,10 @@ fn processKeyPress(
                     mode.changeMode(currentMode, view.return_mode);
                 },
                 '\r' => if (agentState.submit(io, allocator, nodes.items)) {
-                    save_needed.* = true;
+                    changes.mark(agentState.mode);
                 },
                 0x10 => agentState.selectTurn(agentState.turn_index -| 1), // Ctrl+P
-                0x0e => agentState.selectTurn(@min(agentState.turn_index + 1, view.node.explore_turns.items.len -| 1)), // Ctrl+N
+                0x0e => agentState.selectTurn(@min(agentState.turn_index + 1, agentState.turns.items.len -| 1)), // Ctrl+N
                 '\n', 0x0b, 0x04, 0x15 => { // Ctrl+J / Ctrl+K, with Ctrl+D / Ctrl+U as aliases.
                     const turn = agentState.selectedTurn() orelse return false;
                     const reply_text = if (turn.reply) |reply| reply.visibleText() else turn.question;
@@ -283,6 +293,47 @@ fn processKeyPress(
         },
     }
     return false;
+}
+
+const HistoryPaths = struct { expand: []const u8, chat: []const u8 };
+
+fn saveHistory(
+    io: std.Io,
+    paths: HistoryPaths,
+    nodes: []const *Node,
+    next_id: u64,
+    sessions: *const agent.Sessions,
+    panel_mode: agent.PanelMode,
+) !void {
+    switch (panel_mode) {
+        .expand => try storage.saveFile(io, paths.expand, nodes, next_id),
+        .chat => if (sessions.chats) |*chats| try chats.save(io, paths.chat) else |err| return err,
+    }
+}
+
+fn flushHistory(
+    io: std.Io,
+    paths: HistoryPaths,
+    nodes: []const *Node,
+    next_id: u64,
+    sessions: *const agent.Sessions,
+    changes: *agent.Changes,
+    errors: *[2][]const u8,
+) bool {
+    const pending = changes.*;
+    changes.* = .{};
+    for ([_]agent.PanelMode{ .expand, .chat }) |panel_mode| {
+        if (!switch (panel_mode) {
+            .expand => pending.expand,
+            .chat => pending.chat,
+        }) continue;
+        const message = &errors[@intFromEnum(panel_mode)];
+        message.* = "";
+        saveHistory(io, paths, nodes, next_id, sessions, panel_mode) catch |err| {
+            message.* = @errorName(err);
+        };
+    }
+    return pending.expand or pending.chat;
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -344,9 +395,15 @@ pub fn main(init: std.process.Init) !void {
         .environ = init.environ_map,
     };
     defer sessions.deinit(io, allocator);
+    const history_paths: HistoryPaths = .{
+        .expand = path,
+        .chat = try std.mem.concat(init.arena.allocator(), u8, &.{ path, ".chat.json" }),
+    };
+    sessions.chats = chat_history.Store.load(io, allocator, history_paths.chat);
+    if (sessions.chats) |*chats| nextId = chats.nextNodeId(nextId) else |_| {}
     var agent_view: ?AgentView = null;
-    var save_needed = false;
-    var save_error: []const u8 = "";
+    var changes: agent.Changes = .{};
+    var save_errors = [_][]const u8{ "", "" };
     var agent_help: [768]u8 = undefined;
                
     try renderer.initScreen(io);
@@ -383,7 +440,8 @@ pub fn main(init: std.process.Init) !void {
             const state = pane.state;
             const turn = state.selectedTurn();
             const reply = if (state.message.len == 0) if (turn) |entry| entry.reply else null else null;
-            const turn_count = pane.node.explore_turns.items.len;
+            const turn_count = state.turns.items.len;
+            const save_error = save_errors[@intFromEnum(state.mode)];
             const from_child = if (turn) |entry| entry.from_child else null;
             can_delete_turn = currentMode == .agent and state.pending == null and
                 state.message.len == 0 and turn != null and from_child == null;
@@ -400,6 +458,8 @@ pub fn main(init: std.process.Init) !void {
             }
             frame.agent_question = state.question.items;
             frame.agent_model = if (state.config) |config| config.agent.model else |_| "";
+            frame.agent_mode = state.mode;
+            frame.agent_chat_node = if (state.mode == .chat) pane.node.id else null;
             frame.agent_message = if (reply) |result| result.visibleText() else if (state.message.len != 0) state.message else if (turn) |entry| entry.question else "";
             frame.agent_reply_links = if (reply) |result| result.links else &.{};
             frame.agent_reply_scroll = state.reply_scroll;
@@ -416,15 +476,8 @@ pub fn main(init: std.process.Init) !void {
                 key_bytes = try input.agentEscape(&reader.interface, fd);
             }
             const size = try renderer.getScreenSize();
-            const agent_updated = sessions.poll(io, allocator, visible_agent, &save_needed);
-            const archive_updated = save_needed;
-            if (archive_updated) {
-                save_error = "";
-                storage.saveFile(io, path, nodes.items, nextId) catch |err| {
-                    save_error = @errorName(err);
-                };
-                save_needed = false;
-            }
+            const agent_updated = sessions.poll(io, allocator, visible_agent, &changes);
+            const archive_updated = flushHistory(io, history_paths, nodes.items, nextId, &sessions, &changes, &save_errors);
             if (key_bytes != null or !std.meta.eql(ws, size) or agent_updated or archive_updated) {
                 ws = size;
                 break key_bytes;
@@ -436,24 +489,24 @@ pub fn main(init: std.process.Init) !void {
         if (currentMode == .agent and key[0] == 0x18) { // Ctrl+X deletes the displayed turn.
             if (!can_delete_turn) continue;
             const state = agent_view.?.state;
-            const turns = &state.node.explore_turns;
+            const turns = state.turns;
             const index = state.turn_index;
             const turn = turns.orderedRemove(index);
-            storage.saveFile(io, path, nodes.items, nextId) catch {
+            saveHistory(io, history_paths, nodes.items, nextId, &sessions, state.mode) catch {
                 turns.insertAssumeCapacity(index, turn);
                 editMessage = "Delete failed.";
                 continue;
             };
             turn.deinit(allocator);
             state.selectTurn(@min(index, turns.items.len -| 1));
-            save_error = "";
+            save_errors[@intFromEnum(state.mode)] = "";
             editMessage = "Turn deleted";
         } else if (currentMode == .graph and key[0] == 's') {
             editMessage = "Saved";
-            save_error = "";
+            save_errors[@intFromEnum(agent.PanelMode.expand)] = "";
             storage.saveFile(io, path, nodes.items, nextId) catch |err| {
                 editMessage = @errorName(err);
-                save_error = editMessage;
+                save_errors[@intFromEnum(agent.PanelMode.expand)] = editMessage;
             };
         } else if (try processKeyPress(
             key,
@@ -468,19 +521,13 @@ pub fn main(init: std.process.Init) !void {
             &editMessage,
             &geometry,
             &sessions,
-            &save_needed,
+            &changes,
             &agent_view,
             io,
             ws,
         )) {
             break;
         }
-        if (save_needed) {
-            save_error = "";
-            storage.saveFile(io, path, nodes.items, nextId) catch |err| {
-                save_error = @errorName(err);
-            };
-            save_needed = false;
-        }
+        _ = flushHistory(io, history_paths, nodes.items, nextId, &sessions, &changes, &save_errors);
     }
 }

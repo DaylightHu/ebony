@@ -175,6 +175,8 @@ pub const Frame = struct {
     agent_question: []const u8 = "",
     agent_help: []const u8 = "",
     agent_model: []const u8 = "",
+    agent_mode: agent.PanelMode = .expand,
+    agent_chat_node: ?u64 = null,
     agent_message: []const u8 = "",
     agent_reply_links: []const ReplyLink = &.{},
     agent_reply_scroll: usize = 0,
@@ -225,6 +227,7 @@ pub const RenderState = struct {
     size: ?GridSize = null,
     cursor: ?Cursor = null,
     agent_reply_revision: u64 = 0,
+    agent_chat_node: ?u64 = null,
     editor_top: usize = 0,
     edge_key: ?EdgeKey = null,
     has_edge_image: bool = false,
@@ -278,7 +281,8 @@ pub const RenderState = struct {
             }
         }
 
-        const text_wrote = try writeTextDiff(writer, self.previous.items, next, self.agent_reply_revision != frame.agent_reply_revision);
+        const links_changed = self.agent_reply_revision != frame.agent_reply_revision or self.agent_chat_node != frame.agent_chat_node;
+        const text_wrote = try writeTextDiff(writer, self.previous.items, next, links_changed);
         if (cursor) |value| {
             if (reset or self.cursor == null or self.cursor.?.style != value.style) {
                 try writer.print("\x1b[{d} q", .{value.style});
@@ -293,6 +297,7 @@ pub const RenderState = struct {
         self.size = size;
         self.cursor = cursor;
         self.agent_reply_revision = frame.agent_reply_revision;
+        self.agent_chat_node = frame.agent_chat_node;
         self.edge_key = edge_key;
         self.has_edge_image = has_edge_image;
     }
@@ -758,7 +763,7 @@ fn drawAgentPane(target: TextFrame, ws: std.posix.winsize, pane_col: i64, frame:
 
         const separator = " · ";
         const label_space: usize = @intCast(box.right - box.left - 3);
-        const mode_label = try text.clipColumns("Expand", 0, label_space);
+        const mode_label = try text.clipColumns(frame.agent_mode.label(), 0, label_space);
         const mode_width = try text.displayWidth(mode_label.content);
         const separator_width = if (mode_width > 0) try text.displayWidth(separator) else 0;
         const model = try text.clipColumns(frame.agent_model, 0, label_space -| (mode_width + separator_width));
