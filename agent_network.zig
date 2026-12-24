@@ -53,7 +53,19 @@ pub const Config = struct {
     providers: std.json.ArrayHashMap(Provider) = .{},
 };
 
-pub fn loadConfig(io: std.Io, arena: std.mem.Allocator, env: *const std.process.Environ.Map) !Config {
+pub fn loadConfig(io: std.Io, arena: std.mem.Allocator, env: *const std.process.Environ.Map, document_path: []const u8) !Config {
+    var config = try loadGlobalConfig(io, arena, env);
+    if (config.knowledge.directory == null) {
+        const parent = std.Io.Dir.path.dirname(document_path) orelse ".";
+        config.knowledge.directory = std.Io.Dir.cwd().realPathFileAlloc(io, parent, arena) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => return err,
+            else => null,
+        };
+    }
+    return config;
+}
+
+fn loadGlobalConfig(io: std.Io, arena: std.mem.Allocator, env: *const std.process.Environ.Map) !Config {
     const xdg = env.get("XDG_CONFIG_HOME") orelse "";
     const config_dir = if (std.Io.Dir.path.isAbsolute(xdg)) xdg else blk: {
         const home = env.get("HOME") orelse return .{};

@@ -252,7 +252,8 @@ const max_searches = 3;
 const candidates_per_search = 15;
 const max_reads_per_action = 3;
 const max_fetches = max_searches * max_reads_per_action;
-const max_sources = max_fetches + knowledge.max_matches;
+const max_local_actions = 10;
+const max_sources = max_fetches + max_local_actions;
 const max_active_sources = 2;
 const max_source_bytes = 8 * 1024;
 const max_context_bytes = 8 * 1024;
@@ -384,10 +385,24 @@ const compact_prompt =
 ;
 
 const local_prompt =
-    \\Local sources are notes and documents selected from the user's reference
-    \\directory. Evaluate what they support and flag conflicts or uncertainty.
-    \\Record supported findings from them before looking elsewhere when useful.
-    \\Keep local paths and private details or excerpts out of public web queries.
+    \\The user has configured a directory of local documentation and source files.
+    \\After planning, choose local actions, public search, or a report as the task warrants.
+    \\Check local material first when it may cover the topic, even without a named file.
+    \\When a file or implementation is named, use its path or search for it directly.
+    \\Read the relevant text before recording evidence.
+    \\If local sources cover the question and provide useful readings, finish without a web
+    \\search. Search the web when there is a material gap or public verification is useful.
+    \\{"list_local":{}} lists the configured directory. Use path for a subdirectory and
+    \\use local.listing.next as offset for more entries in the same directory.
+    \\{"search_local":{"query":"chapter name, concept or identifier"}} finds matching
+    \\passages. An optional path narrows the search to a directory. Matches are leads.
+    \\{"read_local":{"path":"docs/guide.md","line":42}} opens the file at the relevant
+    \\line. Omit line to start at the beginning. Paths are relative to the configured
+    \\directory or absolute paths within it. To continue in an opened source, use
+    \\inspect with sections[].from or next. Record local evidence using the same source
+    \\and passage IDs as for web material. In read_for, name the actual chapter or
+    \\function and what to pay attention to. Check relevance and version before
+    \\recommending a local file. Keep local paths and private details out of web queries.
 ;
 
 const Source = struct {
@@ -397,6 +412,7 @@ const Source = struct {
     title: []const u8,
     document: evidence.Document,
     window_from: usize = 1,
+    window_limit: usize = 64,
     active_round: usize = 0,
     inspected_from: [max_inspects]usize = undefined,
     inspected_count: usize = 0,
@@ -433,7 +449,10 @@ fn buildSourceViews(arena: std.mem.Allocator, sources: []const Source, round: us
         const just_fetched = round > 1 and source.active_round == round - 1;
         const opened = active.isSet(i) or just_fetched;
         const window: evidence.Window = if (opened)
-            try doc.window(arena, source.window_from, max_source_bytes)
+            try doc.window(arena, source.window_from, max_source_bytes, .{
+                .line_numbers = source.local_path != null,
+                .max_passages = source.window_limit,
+            })
         else
             .{ .passages = &.{}, .next = null };
         const sections = try arena.alloc(evidence.Section, @min(if (opened) @as(usize, 64) else 12, doc.sections.len));
@@ -560,6 +579,9 @@ const ExploreReply = struct {
     search: ?ExploreSearch = null,
     read: ?[]const usize = null,
     inspect: ?ExploreInspect = null,
+    list_local: ?knowledge.List = null,
+    search_local: ?knowledge.Search = null,
+    read_local: ?knowledge.Read = null,
     record: ?[]const RawFinding = null,
     revise: ?ExploreRevision = null,
     report: ?ExploreReport = null,
@@ -591,6 +613,53 @@ const RecordResult = struct {
 
 const RequiredAction = enum { plan, discover, report };
 const Repair = struct { previous_reply: []const u8, problem: ExploreProblem, report_only: bool };
+const LocalResearch = struct {
+    actions_remaining: usize = max_local_actions,
+    listing: ?knowledge.ListResult = null,
+    search: ?knowledge.SearchResult = null,
+    last_error: ?[]const u8 = null,
+
+    fn run(
+        self: *LocalResearch,
+        io: std.Io,
+        arena: std.mem.Allocator,
+        allocator: std.mem.Allocator,
+        directory: []const u8,
+        reply: ExploreReply,
+        sources: *std.ArrayList(Source),
+        round: usize,
+    ) !void {
+        self.actions_remaining -= 1;
+        if (reply.list_local) |args| {
+            self.listing = try knowledge.listSources(io, arena, directory, args);
+        } else if (reply.search_local) |args| {
+            self.search = try knowledge.findSources(io, arena, allocator, directory, args);
+        } else {
+            const args = reply.read_local.?;
+            const path = try knowledge.relativePath(directory, args.path);
+            for (sources.items) |*source| {
+                if (source.local_path == null or !std.mem.eql(u8, source.local_path.?, path)) continue;
+                source.window_from = try args.start(source.document);
+                source.window_limit = args.limit orelse 64;
+                source.active_round = round;
+                return;
+            }
+            const document = try knowledge.readSource(io, arena, directory, path);
+            const from = try args.start(document);
+            try sources.append(arena, .{
+                .id = sources.items.len + 1,
+                .url = try knowledge.fileUri(arena, directory, path),
+                .local_path = path,
+                .title = referenceTitle("", document.text, path),
+                .document = document,
+                .window_from = from,
+                .window_limit = args.limit orelse 64,
+                .active_round = round,
+            });
+        }
+    }
+};
+
 const ResearchState = struct {
     draft: ?ExplorePlan = null,
     revisions: std.ArrayList(ExploreRevision) = .empty,
@@ -601,6 +670,7 @@ const ResearchState = struct {
     recalls: usize = 0,
     recall_result: ?RecallResult = null,
     repair: ?Repair = null,
+    local: ?LocalResearch = null,
 
     fn record(self: *ResearchState, arena: std.mem.Allocator, batch: []const RawFinding, views: []const SourceView) !void {
         var accepted: std.ArrayList(RecordResult.Accepted) = .empty;
@@ -1005,6 +1075,7 @@ fn modelContext(arena: std.mem.Allocator, state: *const ResearchState, views: []
         .search_stop = search_stop,
         .fetch_stop = fetch_stop,
         .repair = state.repair,
+        .local = state.local,
     }, .{ .emit_null_optional_fields = false });
 }
 
@@ -1127,28 +1198,15 @@ fn explore(
     const SearchResponse = struct {
         results: []const SearchCandidate,
     };
-    var state: ResearchState = .{};
+    var state: ResearchState = .{ .local = if (local_enabled) .{} else null };
     var sources: std.ArrayList(Source) = .empty;
-    if (config.knowledge.directory) |directory| {
-        const Task = struct { question: []const u8, node: []const u8 };
-        const task = try std.json.parseFromSliceLeaky(Task, temp, context, .{ .ignore_unknown_fields = true });
-        const title = referenceTitle("", task.node, "");
-        const matches = try knowledge.find(io, temp, allocator, directory, task.question, title);
-        for (matches.matches) |match| {
-            try sources.append(temp, .{
-                .id = sources.items.len + 1,
-                .local_path = match.path,
-                .title = referenceTitle("", match.document.text, match.path),
-                .document = match.document,
-                .window_from = match.from,
-            });
-        }
-        if (config.agent.trace) traceEvent(io, .{ .event = "knowledge_lookup", .matched = matches.matches.len, .scan_limited = matches.limited, .mode = config.knowledge.mode });
-    }
-    const local_sources = sources.items.len;
     var completed_report: ?ExploreReport = null;
     var last_round: usize = 0;
     defer if (config.agent.trace) {
+        var local_count: usize = 0;
+        for (sources.items) |source| {
+            if (source.local_path != null) local_count += 1;
+        }
         const revision = if (completed_report) |report| report.revision else null;
         traceEvent(io, .{
             .event = "explore_result",
@@ -1159,8 +1217,8 @@ fn explore(
             .branches = if (completed_report) |report| report.outline.?.len else 0,
             .findings = state.findings.items.len,
             .readings = if (completed_report) |r| r.readings.len else 0,
-            .local_sources = local_sources,
-            .web_sources = sources.items.len - local_sources,
+            .local_sources = local_count,
+            .web_sources = sources.items.len - local_count,
             .elapsed_ms = explore_start.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds(),
         });
     };
@@ -1169,7 +1227,8 @@ fn explore(
     // Research turns keep slices into the candidate list.
     try candidates.ensureTotalCapacity(temp, max_searches * candidates_per_search);
     var fetched_urls: std.StringHashMapUnmanaged(ReadOutcome) = .empty;
-    for (1..max_model_turns + 1) |round| {
+    const turn_limit: usize = if (local_enabled) max_model_turns + 2 * max_local_actions else max_model_turns;
+    for (1..turn_limit + 1) |round| {
         last_round = round;
         // Only the parsed response, documents and committed state survive a turn.
         var request_arena = std.heap.ArenaAllocator.init(allocator);
@@ -1177,13 +1236,13 @@ fn explore(
         const request = request_arena.allocator();
         const required_action: ?RequiredAction = required: {
             if (state.draft == null) break :required .plan;
-            if (state.draft.?.needs_sources and local_sources == 0 and web != null and research.items.len == 0 and search_stop == null) break :required .discover;
-            if (round >= max_model_turns - 1 or (state.repair != null and state.repair.?.report_only)) break :required .report;
+            if (!local_enabled and state.draft.?.needs_sources and web != null and research.items.len == 0 and search_stop == null) break :required .discover;
+            if (round >= turn_limit - 1 or (state.repair != null and state.repair.?.report_only)) break :required .report;
             break :required null;
         };
         const views = try buildSourceViews(request, sources.items, round);
         const model_research = try compactResearch(request, research.items);
-        const material = try modelContext(request, &state, views, model_research, required_action, search_stop, fetch_stop, fetched_urls.count(), max_model_turns - round);
+        const material = try modelContext(request, &state, views, model_research, required_action, search_stop, fetch_stop, fetched_urls.count(), turn_limit - round);
         const user_content = try std.fmt.allocPrint(request, "Task (json):\n{s}\nSearch material (json):\n{s}", .{ context, material });
         const chat_payload = try std.json.Stringify.valueAlloc(request, .{
             .model = model_id,
@@ -1247,6 +1306,9 @@ fn explore(
             .search = reply.search,
             .read = reply.read,
             .inspect = reply.inspect,
+            .list_local = reply.list_local,
+            .search_local = reply.search_local,
+            .read_local = reply.read_local,
             .record_result = if (problem == null and reply.record != null) state.record_result else null,
             .report = reply.report != null,
             .problem = problem,
@@ -1275,6 +1337,16 @@ fn explore(
             const result = try renderExplore(allocator, &state, .{ .report = report }, sources.items, candidates.items, search_stop orelse fetch_stop);
             completed_report = report;
             return result;
+        }
+
+        if (reply.list_local != null or reply.search_local != null or reply.read_local != null) {
+            const local = &state.local.?;
+            local.last_error = null;
+            local.run(io, temp, allocator, config.knowledge.directory.?, reply, &sources, round) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled => return err,
+                else => local.last_error = @errorName(err),
+            };
+            continue;
         }
 
         if (reply.search) |lookup| {
@@ -1551,6 +1623,7 @@ fn applyAction(arena: std.mem.Allocator, state: *ResearchState, sources: []Sourc
         if (source.document.resolve(request.from) == null)
             return .{ .code = "unknown_passage", .field = "inspect.from", .source = request.source, .passage = request.from, .reason = "Choose a starting passage within passage_count." };
         source.window_from = request.from;
+        source.window_limit = 64;
         source.active_round = turn.round;
         const inspected = source.inspected_from[0..source.inspected_count];
         if (std.mem.findScalar(usize, inspected, request.from) == null) {
@@ -1569,6 +1642,9 @@ fn applyAction(arena: std.mem.Allocator, state: *ResearchState, sources: []Sourc
             if (id == 0 or id > turn.candidate_count or std.mem.findScalar(usize, ids[0..index], id) != null)
                 return .{ .code = "invalid_candidate", .field = "read", .index = index + 1, .reason = "Select distinct IDs from the candidates in research." };
         }
+    } else if (reply.list_local != null or reply.search_local != null or reply.read_local != null) {
+        if (state.local == null or state.local.?.actions_remaining == 0)
+            return .{ .code = "local_unavailable", .reason = "Use available sources or report; no local file actions remain." };
     } else if (reply.search) |*lookup| {
         lookup.query = std.mem.trim(u8, lookup.query, " \t\r\n");
         if (!turn.can_search or turn.research.len >= max_searches)
@@ -1621,7 +1697,7 @@ fn renderExplore(
         links.deinit(allocator);
     }
     switch (outcome) {
-        .report => try writeOverview(allocator, &out, &links, plan, order, report, sources, source_stop),
+        .report => try writeOverview(allocator, &out, &links, plan, order, report, sources, state.findings.items, source_stop),
         .failure => |message| try out.writer.writeAll(message),
     }
     try out.writer.writeAll(Reply.archive_boundary);
@@ -1640,6 +1716,7 @@ fn writeOverview(
     order: []const usize,
     report: ExploreReport,
     sources: []const Source,
+    findings: []const ResearchFinding,
     source_stop: ?[]const u8,
 ) !void {
     const writer = &out.writer;
@@ -1650,10 +1727,10 @@ fn writeOverview(
     const show_current = current_has_readings or (order.len == 0 and progress.status == .answered);
     const current_title = if (current_has_readings) plan.question else progress.text;
     for (order, 1..) |id, number| {
-        try writeTopic(allocator, out, links, number, id, plan.branches[id - 1].title, report, sources);
+        try writeTopic(allocator, out, links, number, id, plan.branches[id - 1].title, report, sources, findings);
     }
     if (show_current)
-        try writeTopic(allocator, out, links, order.len + 1, null, current_title, report, sources);
+        try writeTopic(allocator, out, links, order.len + 1, null, current_title, report, sources, findings);
 
     if (progress.status == .open) {
         if (out.written().len != 0) try writer.writeAll("\n\n");
@@ -1674,6 +1751,7 @@ fn writeTopic(
     title: []const u8,
     report: ExploreReport,
     sources: []const Source,
+    findings: []const ResearchFinding,
 ) !void {
     const writer = &out.writer;
     if (number != 1) try writer.writeAll("\n\n");
@@ -1686,7 +1764,15 @@ fn writeTopic(
         const label = std.mem.trim(u8, reading.read_for, " \t");
         try writer.writeAll("\n   - ");
         if (source.local_path) |path| {
-            try writer.print("{s} — {s}", .{ label, path });
+            const finding = findings[reading.finding - 1];
+            const passage = for (finding.evidence) |ref| {
+                if (ref.source == source.id) break ref.passage;
+            } else unreachable;
+            const start = out.written().len;
+            try writer.print("{s} — {s}:{d} ↗", .{ label, path, source.document.lineOf(passage) });
+            const target = try allocator.dupe(u8, source.url);
+            errdefer allocator.free(target);
+            try links.append(allocator, .{ .start = start, .end = out.written().len, .url = target });
         } else {
             try writeReferenceLink(allocator, out, links, source.url, label);
         }

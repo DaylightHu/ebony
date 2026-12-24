@@ -35,15 +35,22 @@ const prompt =
     \\paths out of web search queries. Stay with explanation and analysis.
     \\Older exchanges remain available through recall_chat. Respond in natural
     \\prose with structure only when it helps the user.
+    \\When the user is working from a local file, read the relevant section, symbol,
+    \\or call site as needed. Follow references only as far as needed to clarify the
+    \\current question. Explain the part the user is asking about, at their current
+    \\level of understanding. Expand the scope to a walkthrough only if they ask
+    \\for one. When useful, mention the section name or line numbers so they can
+    \\return to the original. Search the web for gaps when it would help.
 ;
 
-const ToolName = enum { search_web, read_web, search_local, read_local, recall_chat };
+const ToolName = enum { search_web, read_web, list_local, search_local, read_local, recall_chat };
 const ToolSpec = struct { name: ToolName, description: []const u8, schema: []const u8 };
 const specs = [_]ToolSpec{
     .{ .name = .search_web, .description = "Find public documents. Use short public search terms.", .schema = "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"],\"additionalProperties\":false}" },
     .{ .name = .read_web, .description = "Read a public HTTP(S) page. Use next as from to continue reading.", .schema = "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"from\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"url\"],\"additionalProperties\":false}" },
-    .{ .name = .search_local, .description = "Find relevant documentation or source in the configured knowledge directory.", .schema = "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"],\"additionalProperties\":false}" },
-    .{ .name = .read_local, .description = "Read documentation or source by path relative to the configured knowledge directory. Use next as from.", .schema = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"from\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"path\"],\"additionalProperties\":false}" },
+    .{ .name = .list_local, .description = "List one directory of local documentation and source. Omit path for the configured root. Pass next as offset in the same directory.", .schema = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\",\"minimum\":0}},\"required\":[],\"additionalProperties\":false}" },
+    .{ .name = .search_local, .description = "Find matching sections or symbols in local documentation and source. Optional path narrows the search to a directory. Read a match to verify it.", .schema = "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}},\"required\":[\"query\"],\"additionalProperties\":false}" },
+    .{ .name = .read_local, .description = "Read a bounded excerpt of a local document or source file. Use a path relative to the configured directory, or an absolute path within it. Start at line when known, or reuse next or sections[].from as from. Limit is the maximum number of passages.", .schema = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"from\":{\"type\":\"integer\",\"minimum\":1},\"line\":{\"type\":\"integer\",\"minimum\":1},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":64}},\"required\":[\"path\"],\"additionalProperties\":false}" },
     .{ .name = .recall_chat, .description = "Read a previous exchange on this node, by one-based turn number. Use next as offset to continue.", .schema = "{\"type\":\"object\",\"properties\":{\"turn\":{\"type\":\"integer\",\"minimum\":1},\"offset\":{\"type\":\"integer\",\"minimum\":0}},\"required\":[\"turn\"],\"additionalProperties\":false}" },
 };
 const Tool = struct {
@@ -91,22 +98,32 @@ const Resources = struct {
         const tool = std.meta.stringToEnum(ToolName, call.function.name) orelse return error.UnsupportedChatTool;
         const parse_options: std.json.ParseOptions = .{ .allocate = .alloc_always };
         switch (tool) {
-            .search_web, .search_local => {
+            .search_web => {
                 const args = try std.json.parseFromSliceLeaky(struct { query: []const u8 }, self.arena, call.function.arguments, parse_options);
                 const query = std.mem.trim(u8, args.query, " \t\r\n");
                 if (query.len == 0 or std.mem.findAny(u8, query, "\r\n") != null) return error.InvalidSearchQuery;
-                if (tool == .search_web) return self.searchWeb(query);
-                return self.searchLocal(query);
+                return self.searchWeb(query);
             },
             .read_web => {
                 const args = try std.json.parseFromSliceLeaky(struct { url: []const u8, from: usize = 1 }, self.arena, call.function.arguments, parse_options);
                 const index = try self.webSource(args.url);
-                return std.json.Stringify.valueAlloc(self.arena, try self.sourceWindow(index, args.from), .{});
+                return std.json.Stringify.valueAlloc(self.arena, try self.sourceWindow(index, args.from, 64), .{ .emit_null_optional_fields = false });
+            },
+            .list_local => {
+                const directory = self.directory orelse return error.LocalReadingUnavailable;
+                const args = try std.json.parseFromSliceLeaky(knowledge.List, self.arena, call.function.arguments, parse_options);
+                return std.json.Stringify.valueAlloc(self.arena, try knowledge.listSources(self.client.io, self.arena, directory, args), .{});
+            },
+            .search_local => {
+                const directory = self.directory orelse return error.LocalReadingUnavailable;
+                const args = try std.json.parseFromSliceLeaky(knowledge.Search, self.arena, call.function.arguments, parse_options);
+                return std.json.Stringify.valueAlloc(self.arena, try knowledge.findSources(self.client.io, self.arena, self.client.allocator, directory, args), .{});
             },
             .read_local => {
-                const args = try std.json.parseFromSliceLeaky(struct { path: []const u8, from: usize = 1 }, self.arena, call.function.arguments, parse_options);
-                const index = try self.localSource(args.path);
-                return std.json.Stringify.valueAlloc(self.arena, try self.sourceWindow(index, args.from), .{});
+                const args = try std.json.parseFromSliceLeaky(knowledge.Read, self.arena, call.function.arguments, parse_options);
+                const source = try self.localSource(args);
+                const window = try self.sourceWindow(source.index, source.from, args.limit orelse 8);
+                return std.json.Stringify.valueAlloc(self.arena, window, .{ .emit_null_optional_fields = false });
             },
             .recall_chat => {
                 const args = try std.json.parseFromSliceLeaky(struct { turn: usize, offset: usize = 0 }, self.arena, call.function.arguments, parse_options);
@@ -174,16 +191,14 @@ const Resources = struct {
         return self.sources.items.len - 1;
     }
 
-    fn localSource(self: *Resources, path: []const u8) !usize {
+    fn localSource(self: *Resources, args: knowledge.Read) !struct { index: usize, from: usize } {
         const directory = self.directory orelse return error.LocalReadingUnavailable;
-        if (self.findSource(.local, path)) |i| return i;
-        try self.sources.append(self.arena, .{
-            .kind = .local,
-            .locator = path,
-            .title = path,
-            .document = try knowledge.readSource(self.client.io, self.arena, directory, path),
-        });
-        return self.sources.items.len - 1;
+        const path = try knowledge.relativePath(directory, args.path);
+        if (self.findSource(.local, path)) |i| return .{ .index = i, .from = try args.start(self.sources.items[i].document) };
+        const document = try knowledge.readSource(self.client.io, self.arena, directory, path);
+        const from = try args.start(document);
+        try self.sources.append(self.arena, .{ .kind = .local, .locator = path, .title = path, .document = document });
+        return .{ .index = self.sources.items.len - 1, .from = from };
     }
 
     const Window = struct {
@@ -192,38 +207,29 @@ const Resources = struct {
         title: []const u8,
         passages: []const evidence.PassageView,
         next: ?usize,
+        sections: ?[]const evidence.Section = null,
     };
 
-    fn sourceWindow(self: *const Resources, index: usize, from: usize) !Window {
+    fn sourceWindow(self: *const Resources, index: usize, from: usize, limit: usize) !Window {
         const source = self.sources.items[index];
-        const window = try source.document.window(self.arena, from, max_window_bytes);
+        const window = try source.document.window(self.arena, from, max_window_bytes, .{
+            .max_passages = limit,
+            .line_numbers = source.kind == .local,
+        });
+        const sections = if (source.kind == .local) try self.arena.alloc(evidence.Section, @min(source.document.sections.len, 32)) else null;
+        if (sections) |items| {
+            for (items, source.document.sections[0..items.len]) |*dest, section| {
+                dest.* = .{ .title = network.utf8Prefix(section.title, 128), .from = section.from };
+            }
+        }
         return .{
             .source = index + 1,
             .locator = source.locator,
             .title = titleOf(source.title, source.locator),
             .passages = window.passages,
             .next = window.next,
+            .sections = sections,
         };
-    }
-
-    fn searchLocal(self: *Resources, query: []const u8) ![]const u8 {
-        const directory = self.directory orelse return error.LocalReadingUnavailable;
-        if (query.len > 512) return error.InvalidSearchQuery;
-        const matches = try knowledge.findSources(self.client.io, self.arena, self.client.allocator, directory, query);
-        var windows: [knowledge.max_matches]Window = undefined;
-        for (matches.matches, 0..) |match, i| {
-            const index = self.findSource(.local, match.path) orelse index: {
-                try self.sources.append(self.arena, .{
-                    .kind = .local,
-                    .locator = match.path,
-                    .title = match.path,
-                    .document = match.document,
-                });
-                break :index self.sources.items.len - 1;
-            };
-            windows[i] = try self.sourceWindow(index, match.from);
-        }
-        return std.json.Stringify.valueAlloc(self.arena, .{ .results = windows[0..matches.matches.len], .limited = matches.limited }, .{});
     }
 };
 
@@ -283,7 +289,7 @@ pub fn run(
         const available = switch (spec.name) {
             .search_web => web != null,
             .read_web => fetch != null,
-            .search_local, .read_local => config.knowledge.directory != null,
+            .list_local, .search_local, .read_local => config.knowledge.directory != null,
             .recall_chat => task.turns.len != 0,
         };
         if (!available) continue;
@@ -322,7 +328,7 @@ pub fn run(
         if (requested.len == 0) {
             const answer = std.mem.trim(u8, choice.message.content orelse "", " \r\n\t");
             if (answer.len == 0) return error.EmptyChatResponse;
-            return renderAnswer(allocator, task.question, answer, resources.sources.items);
+            return renderAnswer(allocator, task.question, answer, resources.sources.items, resources.directory);
         }
         if (!allow_tools or requested.len > max_tool_calls) return error.ChatToolLimit;
         try messages.append(temp, .{
@@ -402,7 +408,9 @@ fn previousAnswer(arena: std.mem.Allocator, turn: graph.ExploreTurn) ![]const u8
     if (reply.links.len == 0) return body;
     var out: std.Io.Writer.Allocating = .init(arena);
     try out.writer.writeAll(body);
-    for (reply.links) |link| try out.writer.print("\nSource URL: {s}", .{link.url});
+    for (reply.links) |link| {
+        if (!std.mem.startsWith(u8, link.url, "file://")) try out.writer.print("\nSource URL: {s}", .{link.url});
+    }
     return out.toOwnedSlice();
 }
 
@@ -419,7 +427,7 @@ fn titleOf(title: []const u8, fallback: []const u8) []const u8 {
     return if (line.len == 0) fallback else network.utf8Prefix(line, 256);
 }
 
-fn renderAnswer(allocator: std.mem.Allocator, question: []const u8, answer: []const u8, sources: []const Source) !Reply {
+fn renderAnswer(allocator: std.mem.Allocator, question: []const u8, answer: []const u8, sources: []const Source, directory: ?[]const u8) !Reply {
     var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
     var links: std.ArrayList(Reply.Link) = .empty;
@@ -441,12 +449,13 @@ fn renderAnswer(allocator: std.mem.Allocator, question: []const u8, answer: []co
         try out.writer.print("\n{s} ", .{citation});
         const start = out.written().len;
         try out.writer.writeAll(titleOf(source.title, source.locator));
-        if (source.kind == .web) {
-            try out.writer.writeAll(" ↗");
-            const url = try allocator.dupe(u8, source.locator);
-            errdefer allocator.free(url);
-            try links.append(allocator, .{ .start = start, .end = out.written().len, .url = url });
-        }
+        try out.writer.writeAll(" ↗");
+        const url = switch (source.kind) {
+            .web => try allocator.dupe(u8, source.locator),
+            .local => try knowledge.fileUri(allocator, directory.?, source.locator),
+        };
+        errdefer allocator.free(url);
+        try links.append(allocator, .{ .start = start, .end = out.written().len, .url = url });
     }
     const text = try out.toOwnedSlice();
     errdefer allocator.free(text);
