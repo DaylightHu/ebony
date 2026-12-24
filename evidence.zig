@@ -4,7 +4,7 @@ const Allocator = std.mem.Allocator;
 pub const max_passage_bytes = 1600;
 pub const Ref = struct { source: usize, passage: usize };
 pub const Passage = struct { start: usize, end: usize };
-pub const PassageView = struct { id: usize, text: []const u8 };
+pub const PassageView = struct { id: usize, text: []const u8, line: ?usize = null };
 pub const Section = struct { title: []const u8, from: usize };
 pub const Window = struct { passages: []const PassageView, next: ?usize };
 
@@ -19,15 +19,42 @@ pub const Document = struct {
         return self.text[p.start..p.end];
     }
 
+    pub fn lineOf(self: Document, id: usize) usize {
+        return 1 + std.mem.count(u8, self.text[0..self.passages[id - 1].start], "\n");
+    }
+
+    pub fn passageAtLine(self: Document, line: usize) !usize {
+        if (line == 0) return error.InvalidSourceLine;
+        var offset: usize = 0;
+        for (1..line) |_| {
+            const newline = std.mem.findScalarPos(u8, self.text, offset, '\n') orelse return error.InvalidSourceLine;
+            offset = newline + 1;
+        }
+        for (self.passages, 1..) |passage, id| {
+            if (passage.end > offset) return id;
+        }
+        return error.InvalidSourceLine;
+    }
+
     /// Bound both raw text and JSON overhead for documents with tiny paragraphs.
-    pub fn window(self: Document, arena: Allocator, from: usize, budget: usize) !Window {
+    pub fn window(self: Document, arena: Allocator, from: usize, budget: usize, options: struct {
+        max_passages: usize = 64,
+        line_numbers: bool = false,
+    }) !Window {
         if (self.resolve(from) == null) return error.InvalidPassage;
         var views: std.ArrayList(PassageView) = .empty;
         var left = budget;
         var id = from;
+        var line = if (options.line_numbers) self.lineOf(from) else 0;
+        var previous_start = self.passages[from - 1].start;
         while (self.resolve(id)) |body| : (id += 1) {
-            if (body.len > left or views.items.len == 64) break;
-            try views.append(arena, .{ .id = id, .text = body });
+            if (body.len > left or views.items.len == options.max_passages) break;
+            if (options.line_numbers) {
+                const start = self.passages[id - 1].start;
+                line += std.mem.count(u8, self.text[previous_start..start], "\n");
+                previous_start = start;
+            }
+            try views.append(arena, .{ .id = id, .text = body, .line = if (options.line_numbers) line else null });
             left -= body.len;
         }
         if (views.items.len == 0) return error.WindowTooSmall;

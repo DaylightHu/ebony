@@ -1,5 +1,4 @@
-//! Find a small number of relevant passages in an explicitly configured
-//! Markdown or text directory. Only the selected documents survive the scan.
+//! Read-only access to documents and source in the configured knowledge directory.
 const std = @import("std");
 const evidence = @import("evidence.zig");
 
@@ -8,25 +7,37 @@ pub const Config = struct {
     mode: enum { local_first, local_only } = .local_first,
 };
 
-pub const max_matches = 2;
-const max_file_bytes = 256 * 1024;
+const max_matches = 2;
+const max_file_bytes = 2 * 1024 * 1024;
+const max_list_entries = 50;
 const max_entries = 1024;
 const max_scan_bytes = 32 * 1024 * 1024;
 const max_depth = 12;
 const max_terms = 32;
 
-pub const Match = struct {
+pub const Search = struct { query: []const u8, path: []const u8 = "" };
+pub const Read = struct {
     path: []const u8,
-    document: evidence.Document,
-    from: usize,
-};
+    from: ?usize = null,
+    line: ?usize = null,
+    limit: ?usize = null,
 
-pub const Result = struct {
-    matches: []const Match,
-    limited: bool,
+    pub fn start(self: Read, document: evidence.Document) !usize {
+        if (self.limit) |limit| if (limit == 0 or limit > 64) return error.InvalidPassageLimit;
+        if (self.line) |line| {
+            if (self.from != null) return error.ConflictingSourceOffsets;
+            return document.passageAtLine(line);
+        }
+        const from = self.from orelse 1;
+        if (document.resolve(from) == null) return error.InvalidPassage;
+        return from;
+    }
 };
+pub const List = struct { path: []const u8 = "", offset: usize = 0 };
 
-const FileKinds = enum { notes, sources };
+const Match = struct { path: []const u8, line: usize, preview: []const u8 };
+pub const SearchResult = struct { matches: []const Match, limited: bool };
+pub const ListResult = struct { entries: []const []const u8, next: ?usize };
 
 const Terms = struct {
     buffer: [max_terms][]const u8 = undefined,
@@ -76,64 +87,73 @@ const Terms = struct {
     }
 };
 
-pub fn find(
-    io: std.Io,
-    arena: std.mem.Allocator,
-    allocator: std.mem.Allocator,
-    directory: []const u8,
-    question: []const u8,
-    title: []const u8,
-) !Result {
-    return findFiles(io, arena, allocator, directory, question, title, .notes);
-}
-
 pub fn findSources(
     io: std.Io,
     arena: std.mem.Allocator,
     allocator: std.mem.Allocator,
     directory: []const u8,
-    query: []const u8,
-) !Result {
-    return findFiles(io, arena, allocator, directory, query, "", .sources);
-}
-
-fn findFiles(
-    io: std.Io,
-    arena: std.mem.Allocator,
-    allocator: std.mem.Allocator,
-    directory: []const u8,
-    question: []const u8,
-    title: []const u8,
-    kinds: FileKinds,
-) !Result {
-    if (!std.Io.Dir.path.isAbsolute(directory)) return error.KnowledgeDirectoryMustBeAbsolute;
+    args: Search,
+) !SearchResult {
+    const query = std.mem.trim(u8, args.query, " \t\r\n");
+    if (query.len == 0 or query.len > 512 or std.mem.findAny(u8, query, "\r\n") != null)
+        return error.InvalidSearchQuery;
     var terms: Terms = .{};
-    terms.collect(title);
-    terms.collect(question);
-    const root = try std.Io.Dir.openDirAbsolute(io, directory, .{ .iterate = true, .follow_symlinks = false });
+    terms.collect(query);
+    // Also allow short identifiers and literal filenames.
+    terms.add(query);
+    const prefix = try relativePath(directory, args.path);
+    const root = try openDirectory(io, directory, prefix, true);
     defer root.close(io);
-    const matches = try arena.alloc(Match, max_matches);
-    var scan: Scan = .{ .io = io, .allocator = allocator, .terms = &terms, .kinds = kinds };
+    var scan: Scan = .{ .io = io, .allocator = allocator, .terms = &terms };
     defer for (scan.matches[0..scan.len]) |entry| entry.deinit(allocator);
-    if (terms.len != 0) try scan.visit(root, "", 0);
-    for (scan.matches[0..scan.len], matches[0..scan.len]) |ranked, *match| {
-        const text = try arena.dupe(u8, ranked.text);
+    try scan.visit(root, prefix, 0);
+    const matches = try arena.alloc(Match, scan.len);
+    for (scan.matches[0..scan.len], matches) |ranked, *match| {
         match.* = .{
             .path = try arena.dupe(u8, ranked.path),
-            .document = try evidence.index(arena, text),
-            .from = ranked.from,
+            .preview = try arena.dupe(u8, ranked.preview),
+            .line = ranked.line,
         };
     }
-    return .{ .matches = matches[0..scan.len], .limited = scan.limited };
+    return .{ .matches = matches, .limited = scan.limited };
 }
 
-fn supportedFile(name: []const u8, kinds: FileKinds) bool {
+pub fn listSources(io: std.Io, arena: std.mem.Allocator, directory: []const u8, args: List) !ListResult {
+    const path = try relativePath(directory, args.path);
+    const dir = try openDirectory(io, directory, path, true);
+    defer dir.close(io);
+    var iterator = dir.iterate();
+    var items: std.ArrayList([]const u8) = .empty;
+    var seen: usize = 0;
+    while (try iterator.next(io)) |entry| {
+        if (!allowedName(entry.name)) continue;
+        const suffix: []const u8 = switch (entry.kind) {
+            .directory => "/",
+            .file => if (supportedFile(entry.name)) "" else continue,
+            else => continue,
+        };
+        if (seen >= args.offset) {
+            if (items.items.len == max_list_entries) return .{ .entries = items.items, .next = seen };
+            const prefix = if (path.len == 0) "" else "/";
+            try items.append(arena, try std.mem.concat(arena, u8, &.{ path, prefix, entry.name, suffix }));
+        }
+        seen += 1;
+    }
+    return .{ .entries = items.items, .next = null };
+}
+
+fn supportedFile(name: []const u8) bool {
     const extension = std.Io.Dir.path.extension(name);
-    if (std.ascii.eqlIgnoreCase(extension, ".md") or std.ascii.eqlIgnoreCase(extension, ".txt")) return true;
-    if (kinds == .notes) return false;
+    for ([_][]const u8{ "README", "LICENSE", "Makefile", "Dockerfile", "CMakeLists.txt" }) |basename| {
+        if (std.ascii.eqlIgnoreCase(name, basename)) return true;
+    }
     for ([_][]const u8{
-        ".rst", ".adoc", ".zig", ".c", ".h", ".cpp", ".hpp", ".cc", ".cu", ".cuh",
-        ".py", ".rs", ".go", ".js", ".ts", ".jsx", ".tsx", ".java", ".kt", ".swift",
+        ".md",    ".markdown", ".txt", ".rst",  ".adoc", ".html", ".htm",
+        ".zig",   ".c",        ".h",   ".cpp",  ".hpp",  ".cc",   ".cxx",
+        ".hh",    ".hxx",      ".cu",  ".cuh",  ".py",   ".rs",   ".go",
+        ".js",    ".mjs",      ".ts",  ".jsx",  ".tsx",  ".java", ".kt",
+        ".swift", ".cs",       ".sh",  ".bash", ".lua",  ".rb",   ".php",
+        ".f90",   ".cmake",
     }) |allowed| {
         if (std.ascii.eqlIgnoreCase(extension, allowed)) return true;
     }
@@ -141,28 +161,61 @@ fn supportedFile(name: []const u8, kinds: FileKinds) bool {
 }
 
 fn allowedName(name: []const u8) bool {
-    if (name.len == 0 or name[0] == '.' or !std.unicode.utf8ValidateSlice(name)) return false;
+    if (name.len == 0 or name[0] == '.' or std.mem.findAny(u8, name, "\\:") != null or !std.unicode.utf8ValidateSlice(name)) return false;
     for (name) |byte| {
         if (byte < 0x20 or byte == 0x7f) return false;
     }
     return true;
 }
 
-pub fn readSource(io: std.Io, arena: std.mem.Allocator, directory: []const u8, path: []const u8) !evidence.Document {
+pub fn relativePath(directory: []const u8, path: []const u8) ![]const u8 {
     if (!std.Io.Dir.path.isAbsolute(directory)) return error.KnowledgeDirectoryMustBeAbsolute;
-    if (path.len > 4096 or std.mem.findAny(u8, path, "\\:") != null) return error.InvalidSourcePath;
-    var parts = std.mem.splitScalar(u8, path, '/');
-    var dir = try std.Io.Dir.openDirAbsolute(io, directory, .{ .follow_symlinks = false });
-    defer dir.close(io);
-    var name = parts.next() orelse return error.InvalidSourcePath;
-    while (parts.next()) |next| {
-        if (!allowedName(name)) return error.InvalidSourcePath;
-        const child = try dir.openDir(io, name, .{ .follow_symlinks = false });
-        dir.close(io);
-        dir = child;
-        name = next;
+    if (path.len > 4096) return error.InvalidSourcePath;
+    const root = std.mem.trimEnd(u8, directory, "/");
+    var relative = path;
+    if (std.Io.Dir.path.isAbsolute(path)) {
+        if (std.mem.eql(u8, std.mem.trimEnd(u8, path, "/"), root)) return "";
+        if (!std.mem.startsWith(u8, path, root) or path[root.len] != '/') return error.InvalidSourcePath;
+        relative = path[root.len + 1 ..];
     }
-    if (!allowedName(name) or !supportedFile(name, .sources)) return error.UnsupportedSource;
+    relative = std.mem.trimEnd(u8, relative, "/");
+    if (relative.len != 0) {
+        var parts = std.mem.splitScalar(u8, relative, '/');
+        while (parts.next()) |name| if (!allowedName(name)) return error.InvalidSourcePath;
+    }
+    return relative;
+}
+
+fn openDirectory(io: std.Io, directory: []const u8, relative: []const u8, iterate: bool) !std.Io.Dir {
+    var dir = try std.Io.Dir.openDirAbsolute(io, directory, .{ .iterate = iterate, .follow_symlinks = false });
+    errdefer dir.close(io);
+    if (relative.len != 0) {
+        var parts = std.mem.splitScalar(u8, relative, '/');
+        while (parts.next()) |name| {
+            const child = try dir.openDir(io, name, .{ .iterate = iterate, .follow_symlinks = false });
+            dir.close(io);
+            dir = child;
+        }
+    }
+    return dir;
+}
+
+pub fn fileUri(arena: std.mem.Allocator, directory: []const u8, path: []const u8) ![]const u8 {
+    const absolute = try std.Io.Dir.path.join(arena, &.{ directory, path });
+    defer arena.free(absolute);
+    var uri: std.Io.Writer.Allocating = .init(arena);
+    defer uri.deinit();
+    try uri.writer.writeAll("file://");
+    try (std.Uri.Component{ .raw = absolute }).formatPath(&uri.writer);
+    return uri.toOwnedSlice();
+}
+
+pub fn readSource(io: std.Io, arena: std.mem.Allocator, directory: []const u8, path: []const u8) !evidence.Document {
+    const relative = try relativePath(directory, path);
+    const name = std.Io.Dir.path.basename(relative);
+    if (!supportedFile(name)) return error.UnsupportedSource;
+    const dir = try openDirectory(io, directory, std.Io.Dir.path.dirname(relative) orelse "", false);
+    defer dir.close(io);
     const entry = try dir.statFile(io, name, .{ .follow_symlinks = false });
     if (entry.kind != .file or entry.size > max_file_bytes) return error.UnsupportedSource;
     const file = try dir.openFile(io, name, .{ .allow_directory = false, .follow_symlinks = false });
@@ -173,18 +226,21 @@ pub fn readSource(io: std.Io, arena: std.mem.Allocator, directory: []const u8, p
     var reader = file.reader(io, &buffer);
     const body = reader.interface.allocRemaining(arena, .limited(max_file_bytes)) catch |err|
         return if (err == error.ReadFailed) reader.err orelse err else err;
-    return evidence.index(arena, body);
+    if (std.mem.findScalar(u8, body, 0) != null) return error.UnsupportedSource;
+    const doc = try evidence.index(arena, body);
+    if (doc.passages.len == 0) return error.EmptySource;
+    return doc;
 }
 
 const RankedMatch = struct {
     path: []const u8,
-    text: []const u8,
-    from: usize,
+    preview: []const u8,
+    line: usize,
     score: usize,
 
     fn deinit(self: RankedMatch, allocator: std.mem.Allocator) void {
         allocator.free(self.path);
-        allocator.free(self.text);
+        allocator.free(self.preview);
     }
 };
 
@@ -192,7 +248,6 @@ const Scan = struct {
     io: std.Io,
     allocator: std.mem.Allocator,
     terms: *const Terms,
-    kinds: FileKinds,
     matches: [max_matches]RankedMatch = undefined,
     len: usize = 0,
     entries: usize = 0,
@@ -207,33 +262,29 @@ const Scan = struct {
                 return;
             }
             self.entries += 1;
-            if (entry.name.len == 0 or entry.name[0] == '.' or !std.unicode.utf8ValidateSlice(entry.name)) continue;
-            for (entry.name) |byte| {
-                if (byte < 0x20 or byte == 0x7f) break;
-            } else {
-                switch (entry.kind) {
-                    .directory => {
-                        if (depth >= max_depth) {
-                            self.limited = true;
-                            continue;
-                        }
-                        const child = dir.openDir(self.io, entry.name, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
-                            error.Canceled => return err,
-                            else => continue,
-                        };
-                        defer child.close(self.io);
-                        const path = try self.relativePath(prefix, entry.name);
-                        defer self.allocator.free(path);
-                        try self.visit(child, path, depth + 1);
-                    },
-                    .file => {
-                        if (!supportedFile(entry.name, self.kinds)) continue;
-                        const path = try self.relativePath(prefix, entry.name);
-                        defer self.allocator.free(path);
-                        try self.consider(dir, entry.name, path);
-                    },
-                    else => {},
-                }
+            if (!allowedName(entry.name)) continue;
+            switch (entry.kind) {
+                .directory => {
+                    if (depth >= max_depth) {
+                        self.limited = true;
+                        continue;
+                    }
+                    const child = dir.openDir(self.io, entry.name, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+                        error.Canceled => return err,
+                        else => continue,
+                    };
+                    defer child.close(self.io);
+                    const path = try self.relativePath(prefix, entry.name);
+                    defer self.allocator.free(path);
+                    try self.visit(child, path, depth + 1);
+                },
+                .file => {
+                    if (!supportedFile(entry.name)) continue;
+                    const path = try self.relativePath(prefix, entry.name);
+                    defer self.allocator.free(path);
+                    try self.consider(dir, entry.name, path);
+                },
+                else => {},
             }
         }
     }
@@ -246,6 +297,11 @@ const Scan = struct {
     }
 
     fn consider(self: *Scan, dir: std.Io.Dir, name: []const u8, path: []const u8) !void {
+        const entry = dir.statFile(self.io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.Canceled => return err,
+            else => return,
+        };
+        if (entry.kind != .file) return;
         const file = dir.openFile(self.io, name, .{ .allow_directory = false, .follow_symlinks = false }) catch |err| switch (err) {
             error.Canceled => return err,
             else => return,
@@ -276,6 +332,7 @@ const Scan = struct {
         };
         defer self.allocator.free(body);
         self.bytes += body.len;
+        if (std.mem.findScalar(u8, body, 0) != null) return;
         const path_score = self.terms.count(path);
         const body_score = self.terms.count(body);
         if (path_score == 0 and body_score == 0) return;
@@ -292,7 +349,7 @@ const Scan = struct {
             const score = self.terms.count(document.resolve(id).?);
             if (score > strongest) {
                 strongest = score;
-                from = @max(2, id) - 1;
+                from = id;
             }
         }
         const score = 3 * strongest + 2 * path_score + body_score;
@@ -302,13 +359,16 @@ const Scan = struct {
         {}
         if (i == self.matches.len) return;
 
-        const text = try self.allocator.dupe(u8, body);
-        errdefer self.allocator.free(text);
+        const excerpt = document.resolve(from).?;
+        var end = @min(excerpt.len, 400);
+        while (end < excerpt.len and excerpt[end] & 0xc0 == 0x80) end -= 1;
+        const preview = try self.allocator.dupe(u8, excerpt[0..end]);
+        errdefer self.allocator.free(preview);
         const owned_path = try self.allocator.dupe(u8, path);
         if (self.len == self.matches.len) {
             self.matches[self.len - 1].deinit(self.allocator);
         } else self.len += 1;
         std.mem.copyBackwards(RankedMatch, self.matches[i + 1 .. self.len], self.matches[i .. self.len - 1]);
-        self.matches[i] = .{ .path = owned_path, .text = text, .from = from, .score = score };
+        self.matches[i] = .{ .path = owned_path, .preview = preview, .line = document.lineOf(from), .score = score };
     }
 };

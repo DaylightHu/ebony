@@ -391,7 +391,7 @@ pub fn main(init: std.process.Init) !void {
     var editMessage: []const u8 = "";
     var utf8Input: input.Utf8Input = .{};
     var sessions: agent.Sessions = .{
-        .config = agent.loadConfig(io, init.arena.allocator(), init.environ_map),
+        .config = agent.loadConfig(io, init.arena.allocator(), init.environ_map, path),
         .environ = init.environ_map,
     };
     defer sessions.deinit(io, allocator);
