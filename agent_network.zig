@@ -41,6 +41,7 @@ pub const Config = struct {
         max_output_tokens: u32 = default_max_output_tokens,
         model_output_limits: std.json.ArrayHashMap(u32) = .{},
         trace: bool = false,
+        trace_content: bool = false,
     } = .{},
     knowledge: knowledge.Config = .{},
     websearch: struct {
@@ -103,6 +104,8 @@ pub const FetchTrace = struct {
     exit_code: ?u8 = null,
     error_message: ?[]const u8 = null,
     stderr: ?[]const u8 = null,
+    body_limit: ?usize = null,
+    truncated: ?bool = null,
 };
 
 pub const FetchBackend = union(FetchProvider) {
@@ -175,6 +178,8 @@ const Lightpanda = struct {
     environ: std.process.Environ.Map,
 };
 
+const lightpanda_body_limit = 262144;
+
 fn readLightpanda(
     allocator: std.mem.Allocator,
     gpa: std.mem.Allocator,
@@ -183,6 +188,7 @@ fn readLightpanda(
     url: []const u8,
     trace: *FetchTrace,
 ) !FetchedPage {
+    trace.body_limit = lightpanda_body_limit;
     const output = std.process.run(gpa, io, .{
         .argv = &.{
             browser.executable,     "fetch",
@@ -190,7 +196,7 @@ fn readLightpanda(
             "--dump",               "markdown",
             "--strip-mode",         "clutter",
             "--fail-on-http-error", "--json",
-            "--dump-max-bytes",     "262144",
+            "--dump-max-bytes",     std.fmt.comptimePrint("{d}", .{lightpanda_body_limit}),
             url,
         },
         .environ_map = &browser.environ,
@@ -223,6 +229,7 @@ fn readLightpanda(
         headers: []const struct { name: []const u8, value: []const u8 } = &.{},
         @"error": ?[]const u8 = null,
         terminated: bool = false,
+        truncated: ?bool = null,
         bot_challenge: ?std.json.Value = null,
     };
     const page = std.json.parseFromSliceLeaky(Response, allocator, output.stdout, .{
@@ -235,6 +242,7 @@ fn readLightpanda(
     // Lightpanda reports 0 when navigation did not get an HTTP response.
     trace.http_status = if (page.http_status == 0) null else page.http_status;
     trace.resolved_url = page.url;
+    trace.truncated = page.truncated;
     trace.error_message = page.@"error";
     for (page.headers) |header| {
         if (std.ascii.eqlIgnoreCase(header.name, "content-type")) {

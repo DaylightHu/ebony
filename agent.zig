@@ -14,7 +14,7 @@ const FetchBackend = network.FetchBackend;
 const FetchTrace = network.FetchTrace;
 const toolUri = network.toolUri;
 const postJson = network.postJson;
-const traceEvent = network.traceEvent;
+const ExploreTrace = @import("explore_trace.zig").Trace;
 const utf8Prefix = network.utf8Prefix;
 const isMissingPage = network.isMissingPage;
 
@@ -83,7 +83,7 @@ pub const State = struct {
             return false;
         }
         var task = switch (self.mode) {
-            .expand => snapshot(allocator, question, self.node, nodes),
+            .expand => snapshot(allocator, question, self.node, nodes, config.agent.trace),
             .chat => snapshotChat(allocator, question, self.node, self.turns.items),
         } catch |err| {
             self.message = @errorName(err);
@@ -102,7 +102,7 @@ pub const State = struct {
         };
         self.finished.reset();
         const future = switch (self.mode) {
-            .expand => io.concurrent(explore, .{ io, allocator, config, self.environ, task.context, task.history, &self.finished }),
+            .expand => io.concurrent(explore, .{ io, allocator, config, self.environ, task.context, task.history, task.context_trace, &self.finished }),
             .chat => io.concurrent(chat_mode.run, .{ io, allocator, config, self.environ, task.context, &self.finished }),
         } catch |err| {
             allocator.free(saved_question);
@@ -288,7 +288,7 @@ const explore_prompt =
     \\In question, name what this round addresses. In current_understanding, describe
     \\the starting point or scope, never claim the user already knows it. Consider what evidence
     \\would let you explain, predict, or check the mechanism in the question.
-    \\Set needs_sources for factual questions that require external evidence. Work from
+    \\Set needs_sources for reading requests and factual questions that require evidence. Work from
     \\material the user supplies when that suffices. Child nodes are questions that would
     \\help answer the current question. Their why explains what each would resolve here.
     \\Use as many branches as the research warrants, including zero for a direct answer.
@@ -327,9 +327,10 @@ const explore_prompt =
     \\Give a short example when it makes the present question easier to think about.
     \\For readings, omit branch for this node and use a one-based branch number for
     \\a child. Link each reading to an accepted finding and its supporting source.
-    \\Give a short read_for that tells the user what to look for. Mention a section only
-    \\when present in the source. Compare the accuracy, relevance, explanatory depth,
-    \\and coverage of the text you read. Recommend only material worth reading for the
+    \\Write read_for for the learner: name the section, file, or example and say what
+    \\they can learn there. Mention only locations present in the source. Keep evidence
+    \\IDs and research notes out of public titles and read_for. Compare the accuracy,
+    \\relevance, explanatory depth, and coverage. Recommend only material worth reading for the
     \\assigned topic. When one source is useful in several places, distinguish what to
     \\read for each topic, or recommend it once for the current node if it serves all of them.
     \\Use accepted finding IDs for factual claims. Distinguish hypothetical scenarios
@@ -352,9 +353,13 @@ const expand_prompt =
     \\the user's environment to check where concepts apply. For a conceptual question,
     \\discovery queries should be broad enough to find explanations of the underlying
     \\mechanisms that apply across implementations. Use more specific searches to
-    \\check how those mechanisms apply here. Before spending the remaining fetch budget, check whether the search
-    \\material covers the different parts of the plan. If a guide covers just one part,
-    \\look for sources that explain the other parts.
+    \\check how those mechanisms apply here. Give each explicit reading request a topic
+    \\and keep it in the outline, including a topic whose reading is still missing.
+    \\Search separately for distinct kinds of evidence. For prescribed behavior, look
+    \\for the applicable reference. For observed practice, look for concrete examples
+    \\or implementations. Use names and symbols from an overview to search for those files.
+    \\Apply a site filter only to a topic that calls for that source.
+    \\Use the remaining read budget for sources that address a missing part of the request.
     \\After reading, select the direct child topics someone could meaningfully explore
     \\next. Use what you learned to revise, join or split draft branches when needed.
     \\Keep neighboring topics at a useful, comparable level. Use an API, setup step
@@ -518,6 +523,15 @@ const Candidate = struct {
     preview: SearchCandidate,
     read: ?ReadOutcome = null,
 };
+
+fn publicUrl(raw: []const u8) ?[]const u8 {
+    const url = std.mem.sliceTo(raw, '#');
+    if (url.len > 8192 or std.mem.findAny(u8, url, " \t\r\n") != null) return null;
+    const uri = std.Uri.parse(url) catch return null;
+    if (!std.ascii.eqlIgnoreCase(uri.scheme, "https") and !std.ascii.eqlIgnoreCase(uri.scheme, "http")) return null;
+    if (uri.host == null or uri.user != null or uri.password != null) return null;
+    return url;
+}
 
 const ResearchTurn = struct {
     search: ExploreSearch,
@@ -896,10 +910,18 @@ fn jsonField(err: anyerror, consumed: []const u8) ?[]const u8 {
 }
 
 const HistoryNode = struct { id: u64, turns: []const []const u8 };
+const ContextTrace = struct {
+    const Note = struct { node: u64, body_bytes: usize, body_bytes_sent: usize, turns_available: usize, turns_sent: usize };
+    const HistoryTurn = struct { node: u64, turn: usize, question_bytes: usize, question_sent: usize, reply_bytes: usize, reply_sent: usize, takeaway_bytes: usize, takeaway_sent: usize };
+    notes: []const Note = &.{},
+    history: []const HistoryTurn = &.{},
+    history_bytes_remaining: usize = max_context_bytes,
+};
 const Snapshot = struct {
     arena: std.heap.ArenaAllocator,
     context: []const u8,
     history: []const HistoryNode,
+    context_trace: ContextTrace = .{},
 };
 
 fn archiveNode(arena: std.mem.Allocator, history: *std.ArrayList(HistoryNode), node: *const graph.Node) !void {
@@ -927,7 +949,7 @@ const PriorTurn = struct {
     takeaway_from: ?[]const u8 = null,
 };
 
-fn recentContext(arena: std.mem.Allocator, node: *const graph.Node, limit: usize, remaining: *usize) ![]const PriorTurn {
+fn recentContext(arena: std.mem.Allocator, node: *const graph.Node, limit: usize, remaining: *usize, trace: ?*std.ArrayList(ContextTrace.HistoryTurn)) ![]const PriorTurn {
     var recent: std.ArrayList(PriorTurn) = .empty;
     var index = node.explore_turns.items.len;
     while (index > 0 and recent.items.len < limit and remaining.* != 0) {
@@ -937,18 +959,28 @@ fn recentContext(arena: std.mem.Allocator, node: *const graph.Node, limit: usize
         remaining.* -= user.len;
         const from = if (turn.from_child) |title| utf8Prefix(title, @min(256, remaining.*)) else null;
         if (from) |title| remaining.* -= title.len;
-        const answer = if (turn.reply) |reply| blk: {
+        const body: ?[]const u8 = if (turn.reply) |reply| blk: {
             // The archived display includes the user question and sources. The
             // model gets the answer excerpt with the question in its own field.
             const prefix_len = "You\n".len + turn.question.len + "\n\n".len;
             const record = reply.archivedText() orelse reply.text;
-            const body = if (record.len >= prefix_len and std.mem.startsWith(u8, record, "You\n"))
+            break :blk if (record.len >= prefix_len and std.mem.startsWith(u8, record, "You\n"))
                 record[prefix_len..]
             else
                 record;
-            break :blk utf8Prefix(body, @min(1536, remaining.*));
         } else null;
+        const answer: ?[]const u8 = if (body) |text| utf8Prefix(text, @min(1536, remaining.*)) else null;
         if (answer) |text| remaining.* -= text.len;
+        if (trace) |rows| rows.append(arena, .{
+            .node = node.id,
+            .turn = index + 1,
+            .question_bytes = turn.question.len,
+            .question_sent = user.len,
+            .reply_bytes = if (body) |text| text.len else 0,
+            .reply_sent = if (answer) |text| text.len else 0,
+            .takeaway_bytes = if (turn.from_child) |text| text.len else 0,
+            .takeaway_sent = if (from) |text| text.len else 0,
+        }) catch {};
         try recent.append(arena, .{ .user = user, .assistant = answer, .takeaway_from = from });
     }
     std.mem.reverse(PriorTurn, recent.items);
@@ -960,6 +992,7 @@ fn snapshot(
     question: []const u8,
     node: *const graph.Node,
     nodes: []const *graph.Node,
+    trace: bool,
 ) !Snapshot {
     var arena = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();
@@ -975,8 +1008,13 @@ fn snapshot(
     try archiveNode(temp, &history, node);
     var ancestors: std.ArrayList(Ancestor) = .empty;
     var children: std.ArrayList([]const u8) = .empty;
+    var trace_notes: std.ArrayList(ContextTrace.Note) = .empty;
+    var trace_history: std.ArrayList(ContextTrace.HistoryTurn) = .empty;
+    const history_trace = if (trace) &trace_history else null;
     var history_budget: usize = max_context_bytes;
-    const recent = try recentContext(temp, node, 2, &history_budget);
+    const recent = try recentContext(temp, node, 2, &history_budget, history_trace);
+    const note = utf8Prefix(node.description.items, max_context_bytes);
+    if (trace) trace_notes.append(temp, .{ .node = node.id, .body_bytes = node.description.items.len, .body_bytes_sent = note.len, .turns_available = node.explore_turns.items.len, .turns_sent = recent.len }) catch {};
     var parent = node.parent;
     while (parent) |ancestor| : (parent = ancestor.parent) {
         if (ancestors.items.len == nodes.len) return error.ParentCycle;
@@ -984,13 +1022,17 @@ fn snapshot(
         // Include the nearest notes and the root even on a deep exploration path.
         const include_note = ancestors.items.len < 2 or ancestor.parent == null;
         try archiveNode(temp, &history, ancestor);
+        const body = ancestor.description.items[title.len..];
+        const sent = if (include_note) utf8Prefix(body, 1536) else null;
+        const dialogue = try recentContext(temp, ancestor, 1, &history_budget, history_trace);
         try ancestors.append(temp, .{
             .id = ancestor.id,
             .title = title,
             .turn_count = ancestor.explore_turns.items.len,
-            .note = if (include_note) utf8Prefix(ancestor.description.items[title.len..], 1536) else null,
-            .recent_dialogue = try recentContext(temp, ancestor, 1, &history_budget),
+            .note = sent,
+            .recent_dialogue = dialogue,
         });
+        if (trace) trace_notes.append(temp, .{ .node = ancestor.id, .body_bytes = body.len, .body_bytes_sent = if (sent) |text| text.len else 0, .turns_available = ancestor.explore_turns.items.len, .turns_sent = dialogue.len }) catch {};
     }
     std.mem.reverse(Ancestor, ancestors.items);
     for (nodes) |candidate| {
@@ -999,13 +1041,17 @@ fn snapshot(
     const context = try std.json.Stringify.valueAlloc(temp, .{
         .question = question,
         .ancestors = ancestors.items,
-        .node = utf8Prefix(node.description.items, max_context_bytes),
+        .node = note,
         .node_id = node.id,
         .turn_count = node.explore_turns.items.len,
         .children = children.items,
         .recent_dialogue = recent,
     }, .{ .emit_null_optional_fields = false });
-    return .{ .arena = arena, .context = context, .history = history.items };
+    return .{ .arena = arena, .context = context, .history = history.items, .context_trace = .{
+        .notes = trace_notes.items,
+        .history = trace_history.items,
+        .history_bytes_remaining = history_budget,
+    } };
 }
 
 fn snapshotChat(
@@ -1111,6 +1157,61 @@ fn contextStats(system: []const u8, user: []const u8, views: []const SourceView,
     };
 }
 
+fn traceRequest(trace: ExploreTrace, mem: std.mem.Allocator, round: usize, body: []const u8, sources: []const Source, views: []const SourceView, research: []const ResearchTurn, compact: []const ResearchTurn, budget: anytype) void {
+    if (!trace.config.agent.trace) return;
+    const Window = struct {
+        source: usize,
+        from: ?usize,
+        next: ?usize,
+        count: usize,
+        total: usize,
+        sections_sent: usize,
+        sections_total: usize,
+        section_starts: []const usize,
+    };
+    const windows = mem.alloc(Window, views.len) catch return;
+    for (windows, sources, views) |*window, source, view| {
+        const starts = mem.alloc(usize, view.sections.len) catch return;
+        for (starts, view.sections) |*id, section| id.* = section.from;
+        window.* = .{
+            .source = view.id,
+            .from = view.window_from,
+            .next = view.next,
+            .count = view.passages.len,
+            .total = view.passage_count,
+            .sections_sent = view.sections.len,
+            .sections_total = source.document.sections.len,
+            .section_starts = starts,
+        };
+    }
+    const Cut = struct { candidate: usize, title_removed: usize, url_removed: usize, snippet_removed: usize };
+    var cuts: std.ArrayList(Cut) = .empty;
+    for (research, compact) |original, sent| {
+        for (original.candidates, sent.candidates) |candidate, shown| {
+            const input_snippet: []const u8 = if (candidate.preview.snippet orelse candidate.preview.summary) |snippet| snippet else "";
+            const sent_snippet: []const u8 = shown.preview.snippet orelse "";
+            const cut: Cut = .{
+                .candidate = candidate.id,
+                .title_removed = candidate.preview.title.len - shown.preview.title.len,
+                .url_removed = candidate.preview.url.len - shown.preview.url.len,
+                .snippet_removed = input_snippet.len - sent_snippet.len,
+            };
+            if (cut.title_removed != 0 or cut.url_removed != 0 or cut.snippet_removed != 0) cuts.append(mem, cut) catch return;
+        }
+    }
+    trace.emit(.{
+        .event = "chat_request",
+        .round = round,
+        .request_body = if (trace.content) body else null,
+        .body_bytes = body.len,
+        .source_windows = windows,
+        .candidate_truncation = cuts.items,
+        .window_bytes_limit = max_source_bytes,
+        .active_source_limit = max_active_sources,
+        .budget = budget,
+    });
+}
+
 fn explore(
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -1118,6 +1219,7 @@ fn explore(
     environ: *const std.process.Environ.Map,
     context: []const u8,
     history: []const HistoryNode,
+    context_trace: ContextTrace,
     finished: *std.Io.Event,
 ) anyerror!Reply {
     defer finished.set(io);
@@ -1125,6 +1227,8 @@ fn explore(
     defer arena.deinit();
     const temp = arena.allocator();
     const explore_start = std.Io.Clock.awake.now(io);
+    const trace = ExploreTrace.init(io, allocator, config);
+    trace.emit(.{ .event = "explore_start", .model = config.agent.model, .trace_content = trace.content, .task = if (trace.content) context else null, .context_limits = context_trace });
 
     const selected = config.agent.model;
     const slash = std.mem.findScalar(u8, selected, '/') orelse return error.ExpectedProviderAndModel;
@@ -1175,7 +1279,7 @@ fn explore(
         break :blk null;
     };
     defer if (config.agent.trace and (search_stop != null or fetch_stop != null)) {
-        traceEvent(io, .{
+        trace.emit(.{
             .event = "research_stop",
             .search_provider = search_id,
             .fetch_provider = config.webfetch.provider,
@@ -1200,15 +1304,29 @@ fn explore(
     };
     var state: ResearchState = .{ .local = if (local_enabled) .{} else null };
     var sources: std.ArrayList(Source) = .empty;
+    var research: std.ArrayList(ResearchTurn) = .empty;
+    var candidates: std.ArrayList(Candidate) = .empty;
+    var fetched_urls: std.StringHashMapUnmanaged(ReadOutcome) = .empty;
     var completed_report: ?ExploreReport = null;
     var last_round: usize = 0;
+    var retries: usize = 0;
+    var cache_hits: usize = 0;
+    var fetch_attempts: usize = 0;
+    var stop_reason: []const u8 = "error_or_cancellation";
     defer if (config.agent.trace) {
         var local_count: usize = 0;
         for (sources.items) |source| {
             if (source.local_path != null) local_count += 1;
         }
         const revision = if (completed_report) |report| report.revision else null;
-        traceEvent(io, .{
+        var unselected: [max_searches * candidates_per_search]usize = undefined;
+        var unselected_count: usize = 0;
+        for (candidates.items) |candidate| {
+            if (candidate.read != null) continue;
+            unselected[unselected_count] = candidate.id;
+            unselected_count += 1;
+        }
+        trace.emit(.{
             .event = "explore_result",
             .round = last_round,
             .status = if (completed_report != null) "report" else "ended_without_report",
@@ -1219,14 +1337,20 @@ fn explore(
             .readings = if (completed_report) |r| r.readings.len else 0,
             .local_sources = local_count,
             .web_sources = sources.items.len - local_count,
+            .stop_reason = stop_reason,
+            .searches = research.items.len,
+            .fetch_attempts = fetch_attempts,
+            .fetch_cache_hits = cache_hits,
+            .inspections = state.inspects,
+            .record_actions = state.records,
+            .retries = retries,
+            .local_actions_remaining = if (state.local) |local| local.actions_remaining else null,
+            .unselected_candidates = unselected[0..unselected_count],
             .elapsed_ms = explore_start.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds(),
         });
     };
-    var research: std.ArrayList(ResearchTurn) = .empty;
-    var candidates: std.ArrayList(Candidate) = .empty;
     // Research turns keep slices into the candidate list.
     try candidates.ensureTotalCapacity(temp, max_searches * candidates_per_search);
-    var fetched_urls: std.StringHashMapUnmanaged(ReadOutcome) = .empty;
     const turn_limit: usize = if (local_enabled) max_model_turns + 2 * max_local_actions else max_model_turns;
     for (1..turn_limit + 1) |round| {
         last_round = round;
@@ -1242,7 +1366,7 @@ fn explore(
         };
         const views = try buildSourceViews(request, sources.items, round);
         const model_research = try compactResearch(request, research.items);
-        const material = try modelContext(request, &state, views, model_research, required_action, search_stop, fetch_stop, fetched_urls.count(), turn_limit - round);
+        const material = try modelContext(request, &state, views, model_research, required_action, search_stop, fetch_stop, fetch_attempts, turn_limit - round);
         const user_content = try std.fmt.allocPrint(request, "Task (json):\n{s}\nSearch material (json):\n{s}", .{ context, material });
         const chat_payload = try std.json.Stringify.valueAlloc(request, .{
             .model = model_id,
@@ -1255,10 +1379,23 @@ fn explore(
             .stream = false,
             .max_tokens = max_tokens,
         }, .{});
+        traceRequest(trace, request, round, chat_payload, sources.items, views, research.items, model_research, .{
+            .required_action = required_action,
+            .searches_remaining = if (search_stop != null) 0 else max_searches - research.items.len,
+            .fetches_remaining = if (fetch_stop != null or (search_stop != null and research.items.len == 0)) 0 else max_fetches - fetch_attempts,
+            .inspects_remaining = max_inspects - state.inspects,
+            .record_actions_remaining = max_record_actions - state.records,
+            .local_actions_remaining = if (state.local) |local| local.actions_remaining else null,
+            .turns_after_this = turn_limit - round,
+            .search_stop = search_stop,
+            .fetch_stop = fetch_stop,
+        });
         const chat_start = std.Io.Clock.awake.now(io);
-        const chat_body = postJson(&client, chat_uri, model.bearer, chat_payload, response_buffer, null) catch |err| {
+        var chat_http: network.HttpResponse = .{};
+        const chat_body = postJson(&client, chat_uri, model.bearer, chat_payload, response_buffer, &chat_http) catch |err| {
             if (err == error.Canceled or err == error.OutOfMemory) return err;
-            if (config.agent.trace) traceEvent(io, .{ .event = "chat_error", .round = round, .reason = @errorName(err) });
+            stop_reason = @errorName(err);
+            trace.emit(.{ .event = "chat_error", .round = round, .reason = stop_reason, .http_status = if (chat_http.status) |status| @backingInt(status) else null });
             const message = try std.fmt.allocPrint(temp, "Research failed while requesting a model reply ({s}).", .{@errorName(err)});
             return renderExplore(allocator, &state, .{ .failure = message }, sources.items, candidates.items, null);
         };
@@ -1268,26 +1405,37 @@ fn explore(
             .allocate = .alloc_always,
         }) catch |err| {
             if (err == error.OutOfMemory) return err;
+            stop_reason = "invalid_model_response";
+            trace.emit(.{ .event = "chat_error", .round = round, .reason = stop_reason, .response_bytes = chat_body.len });
             return renderExplore(allocator, &state, .{ .failure = "The model service returned an invalid response." }, sources.items, candidates.items, null);
         };
-        if (config.agent.trace) traceEvent(io, .{
+        const choice = if (chat.choices.len > 0) chat.choices[0] else null;
+        if (config.agent.trace) trace.emit(.{
             .event = "chat_response",
             .round = round,
             .model = selected,
             .context = contextStats(system_prompt, user_content, views, model_research),
             .request_id = if (chat.id == .string) chat.id.string else null,
-            .finish_reason = if (chat.choices.len > 0) chat.choices[0].finish_reason else null,
+            .finish_reason = if (choice) |item| item.finish_reason else null,
+            .response_bytes = chat_body.len,
+            .content = if (trace.content) if (choice) |item| item.message.content else null else null,
             .max_tokens = max_tokens,
             .usage = chat.usage,
             .elapsed_ms = chat_ms,
         });
-        if (chat.choices.len == 0)
+        if (chat.choices.len == 0) {
+            stop_reason = "empty_model_response";
             return renderExplore(allocator, &state, .{ .failure = "The model service returned an empty response." }, sources.items, candidates.items, null);
-        if (std.mem.eql(u8, chat.choices[0].finish_reason orelse "", "length"))
+        }
+        if (std.mem.eql(u8, chat.choices[0].finish_reason orelse "", "length")) {
+            stop_reason = "model_output_limit";
             return renderExplore(allocator, &state, .{ .failure = "Research reached the model output limit." }, sources.items, candidates.items, null);
+        }
         const content = chat.choices[0].message.content orelse "";
         var reply: ExploreReply = .{};
         const previous_count = state.findings.items.len;
+        const previous_inspects = state.inspects;
+        const is_retry = state.repair != null;
         const current_turn: Turn = .{
             .required = required_action,
             .round = round,
@@ -1298,32 +1446,53 @@ fn explore(
             .can_search = search_stop == null and web != null,
         };
         const problem = try applyAction(temp, &state, sources.items, current_turn, content, &reply);
-        if (config.agent.trace) traceEvent(io, .{
-            .event = "chat_action",
-            .round = round,
-            .plan = reply.plan != null,
-            .revise = reply.revise != null,
-            .search = reply.search,
-            .read = reply.read,
-            .inspect = reply.inspect,
-            .list_local = reply.list_local,
-            .search_local = reply.search_local,
-            .read_local = reply.read_local,
-            .record_result = if (problem == null and reply.record != null) state.record_result else null,
-            .report = reply.report != null,
-            .problem = problem,
-            .repair = state.repair != null,
-            .required_action = required_action,
-            .sources = sources.items.len,
-            .previous_findings = previous_count,
-        });
+        if (config.agent.trace) {
+            var record_log = if (problem == null and reply.record != null) state.record_result else null;
+            if (!trace.content) if (record_log) |*record_result| {
+                if (request.dupe(ExploreProblem, record_result.rejected)) |items| {
+                    for (items) |*item| item.rejected_finding = null;
+                    record_result.rejected = items;
+                } else |_| record_result.rejected = &.{};
+            };
+            trace.emit(.{
+                .event = "chat_action",
+                .round = round,
+                .plan = reply.plan != null,
+                .revise = reply.revise != null,
+                .search = reply.search,
+                .read = reply.read,
+                .inspect = reply.inspect,
+                .inspect_charged = if (reply.inspect != null) state.inspects - previous_inspects else null,
+                .list_local = reply.list_local,
+                .search_local = reply.search_local,
+                .read_local = reply.read_local,
+                .record_result = record_log,
+                .report = reply.report != null,
+                .problem = problem,
+                .repair = is_retry,
+                .will_retry = problem != null and !is_retry and round < turn_limit,
+                .required_action = required_action,
+                .sources = sources.items.len,
+                .previous_findings = previous_count,
+                .recall = reply.recall,
+            });
+            if (record_log) |record| for (record.accepted) |item| trace.emit(.{
+                .event = "finding_accepted",
+                .round = round,
+                .index = item.index,
+                .id = item.id,
+                .evidence = state.findings.items[item.id - 1].evidence,
+            });
+        }
         if (problem) |issue| {
             if (state.repair != null) {
+                stop_reason = "validation_failed_after_retry";
                 const message = try std.fmt.allocPrint(temp, "Research failed after retry ({s}, {f}).\n{s}", .{
                     issue.code, std.zig.fmtString(issue.field orelse "action"), issue.reason,
                 });
                 return renderExplore(allocator, &state, .{ .failure = message }, sources.items, candidates.items, null);
             }
+            retries += 1;
             state.repair = .{ .previous_reply = content, .problem = issue, .report_only = reply.report != null and state.draft != null and required_action != .discover };
             continue;
         }
@@ -1335,17 +1504,50 @@ fn explore(
         if (reply.plan != null or reply.revise != null) continue;
         if (reply.report) |report| {
             const result = try renderExplore(allocator, &state, .{ .report = report }, sources.items, candidates.items, search_stop orelse fetch_stop);
+            const plan = if (report.revision) |revision| revision.plan else state.draft.?;
+            var visible_readings: usize = 0;
+            if (config.agent.trace) for (report.readings, 0..) |reading, index| {
+                // The overview displays each source once per topic.
+                for (report.readings[0..index]) |earlier| {
+                    if (earlier.branch == reading.branch and earlier.source == reading.source) break;
+                } else {
+                    visible_readings += 1;
+                    trace.emit(.{
+                        .event = "reading_delivered",
+                        .round = round,
+                        .index = index + 1,
+                        .branch = reading.branch,
+                        .finding = reading.finding,
+                        .source = reading.source,
+                        .url = sources.items[reading.source - 1].url,
+                        .topic = if (trace.content) if (reading.branch) |branch| plan.branches[branch - 1].title else plan.question else null,
+                        .evidence = state.findings.items[reading.finding - 1].evidence,
+                    });
+                }
+            };
             completed_report = report;
+            stop_reason = @tagName(report.progress.?.status);
+            trace.emit(.{ .event = "report_delivered", .round = round, .status = stop_reason, .outline = report.outline, .revised = report.revision != null, .submitted_readings = report.readings.len, .visible_readings = visible_readings });
             return result;
         }
 
         if (reply.list_local != null or reply.search_local != null or reply.read_local != null) {
             const local = &state.local.?;
+            const earlier_sources = sources.items.len;
             local.last_error = null;
             local.run(io, temp, allocator, config.knowledge.directory.?, reply, &sources, round) catch |err| switch (err) {
                 error.OutOfMemory, error.Canceled => return err,
                 else => local.last_error = @errorName(err),
             };
+            trace.emit(.{
+                .event = "local_result",
+                .round = round,
+                .error_kind = local.last_error,
+                .actions_remaining = local.actions_remaining,
+                .sources_added = sources.items.len - earlier_sources,
+                .listing = if (trace.content and reply.list_local != null and local.last_error == null) local.listing else null,
+                .matches = if (trace.content and reply.search_local != null and local.last_error == null) local.search else null,
+            });
             continue;
         }
 
@@ -1356,9 +1558,11 @@ fn explore(
                 .count = candidates_per_search,
                 .need_content = false,
             }, .{});
-            const search_body = postJson(&client, search_uri.?, web.?.bearer, search_payload, response_buffer, null) catch |err| {
+            var search_http: network.HttpResponse = .{};
+            const search_body = postJson(&client, search_uri.?, web.?.bearer, search_payload, response_buffer, &search_http) catch |err| {
                 if (err == error.Canceled or err == error.OutOfMemory) return err;
                 search_stop = try std.fmt.allocPrint(temp, "Search failed ({s}).", .{@errorName(err)});
+                trace.emit(.{ .event = "search_error", .round = round, .reason = @errorName(err), .http_status = if (search_http.status) |status| @backingInt(status) else null });
                 continue;
             };
             const search = std.json.parseFromSliceLeaky(SearchResponse, temp, search_body, .{
@@ -1366,18 +1570,14 @@ fn explore(
                 .allocate = .alloc_always,
             }) catch |err| {
                 if (err == error.OutOfMemory) return err;
-                if (config.agent.trace) traceEvent(io, .{ .event = "search_error", .round = round, .reason = @errorName(err) });
+                if (config.agent.trace) trace.emit(.{ .event = "search_error", .round = round, .reason = @errorName(err) });
                 search_stop = "The search service returned an invalid response.";
                 continue;
             };
             const first = candidates.items.len;
             for (search.results) |page| {
                 if (candidates.items.len - first == candidates_per_search) break;
-                const url = std.mem.sliceTo(page.url, '#');
-                if (url.len > 8192 or std.mem.findAny(u8, url, " \t\r\n") != null) continue;
-                const uri = std.Uri.parse(url) catch continue;
-                if (!std.ascii.eqlIgnoreCase(uri.scheme, "https") and !std.ascii.eqlIgnoreCase(uri.scheme, "http")) continue;
-                if (uri.host == null or uri.user != null or uri.password != null) continue;
+                const url = publicUrl(page.url) orelse continue;
                 var preview = page;
                 preview.url = url;
                 candidates.appendAssumeCapacity(.{ .id = candidates.items.len + 1, .preview = preview });
@@ -1385,13 +1585,14 @@ fn explore(
             const turn = &research.items[research.items.len - 1];
             turn.returned = search.results.len;
             turn.candidates = candidates.items[first..];
-            if (config.agent.trace) traceEvent(io, .{
+            if (config.agent.trace) trace.emit(.{
                 .event = "search_results",
                 .round = round,
                 .provider = search_id,
                 .query = lookup.query,
                 .returned = turn.returned,
                 .candidates = turn.candidates,
+                .provider_results = if (trace.content) search.results else null,
             });
             continue;
         }
@@ -1399,21 +1600,26 @@ fn explore(
         const ids = reply.read.?;
         for (ids) |id| {
             const candidate = &candidates.items[id - 1];
-            if (candidate.read != null) continue;
+            if (candidate.read) |previous| {
+                trace.emit(.{ .event = "fetch_cached", .round = round, .candidate_id = id, .outcome = previous, .reason = "candidate_already_handled" });
+                continue;
+            }
             const url = candidate.preview.url;
             if (fetched_urls.get(url)) |previous| {
                 candidate.read = switch (previous) {
-                    .fetched => |source| .{ .reused = source },
+                    .fetched, .reused => |source| .{ .reused = source },
                     .failed => |reason| .{ .previous_failure = reason },
                     else => unreachable,
                 };
+                cache_hits += 1;
+                trace.emit(.{ .event = "fetch_cached", .round = round, .candidate_id = id, .url = url, .outcome = candidate.read, .reason = "url_already_handled" });
                 continue;
             }
-            const budget_reason: ?[]const u8 = if (fetched_urls.count() == max_fetches) "FetchBudgetReached" else null;
+            const budget_reason: ?[]const u8 = if (fetch_attempts == max_fetches) "FetchBudgetReached" else null;
             const skip_reason = fetch_stop orelse budget_reason;
             if (skip_reason) |reason| {
                 candidate.read = .{ .skipped = reason };
-                if (config.agent.trace) traceEvent(io, .{
+                if (config.agent.trace) trace.emit(.{
                     .event = "fetch_skipped",
                     .round = round,
                     .candidate_id = id,
@@ -1426,6 +1632,7 @@ fn explore(
 
             const fetch_start = std.Io.Clock.awake.now(io);
             var fetch_trace: FetchTrace = .{};
+            fetch_attempts += 1;
             const fetched_result = fetch_backend.?.read(temp, &client, url, response_buffer, &fetch_trace);
             const fetch_ms = fetch_start.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
             const outcome: ReadOutcome = read: {
@@ -1445,6 +1652,13 @@ fn explore(
                 const page_text = std.mem.trim(u8, fetched.content, " \t\r\n");
                 if (page_text.len == 0) break :read .{ .failed = "EmptyContent" };
                 if (isMissingPage(fetched.title, page_text)) break :read .{ .failed = "MissingPage" };
+                const resolved = if (fetch_trace.resolved_url) |target| publicUrl(target) else null;
+                if (resolved) |target| {
+                    if (fetched_urls.get(target)) |previous| switch (previous) {
+                        .fetched, .reused => |source_id| break :read .{ .reused = source_id },
+                        else => {},
+                    };
+                }
                 const title = if (fetched.title.len != 0) fetched.title else candidate.preview.title;
                 try sources.append(temp, .{
                     .id = sources.items.len + 1,
@@ -1453,10 +1667,14 @@ fn explore(
                     .document = try evidence.index(temp, fetched.content),
                     .active_round = round,
                 });
-                break :read .{ .fetched = sources.items.len };
+                const opened: ReadOutcome = .{ .fetched = sources.items.len };
+                if (resolved) |target| try fetched_urls.put(temp, target, opened);
+                break :read opened;
             };
             if (config.agent.trace) {
-                traceEvent(io, .{
+                const page = if (fetched_result) |item| item else |_| null;
+                const doc = if (outcome == .fetched) sources.items[outcome.fetched - 1].document else null;
+                trace.emit(.{
                     .event = "fetch",
                     .round = round,
                     .candidate_id = id,
@@ -1466,8 +1684,13 @@ fn explore(
                     .http_status = fetch_trace.http_status,
                     .content_type = fetch_trace.content_type,
                     .exit_code = fetch_trace.exit_code,
-                    .error_message = fetch_trace.error_message,
-                    .stderr = fetch_trace.stderr,
+                    .error_message = if (trace.content) fetch_trace.error_message else null,
+                    .stderr = if (trace.content) fetch_trace.stderr else null,
+                    .body_bytes = if (page) |item| item.content.len else null,
+                    .body_limit = fetch_trace.body_limit,
+                    .backend_reported_truncation = fetch_trace.truncated,
+                    .body = if (trace.content) if (page) |item| item.content else null else null,
+                    .passage_count = if (doc) |document| document.passages.len else null,
                     .elapsed_ms = fetch_ms,
                     .outcome = outcome,
                 });
@@ -1476,6 +1699,7 @@ fn explore(
             candidate.read = outcome;
         }
     }
+    stop_reason = "model_turn_limit";
     return renderExplore(allocator, &state, .{ .failure = "Research reached its turn limit without a valid result." }, sources.items, candidates.items, null);
 }
 
@@ -1616,21 +1840,21 @@ fn applyAction(arena: std.mem.Allocator, state: *ResearchState, sources: []Sourc
         };
         state.recalls += 1;
     } else if (reply.inspect) |request| {
-        if (state.inspects >= max_inspects) return .{ .code = "inspect_limit", .field = "inspect", .reason = "No inspections remain. Record visible evidence or report." };
         if (request.source == 0 or request.source > sources.len)
             return .{ .code = "unknown_source", .field = "inspect.source", .source = request.source, .reason = "Choose an existing source ID." };
         const source = &sources[request.source - 1];
         if (source.document.resolve(request.from) == null)
             return .{ .code = "unknown_passage", .field = "inspect.from", .source = request.source, .passage = request.from, .reason = "Choose a starting passage within passage_count." };
+        const inspected = source.inspected_from[0..source.inspected_count];
+        if (std.mem.findScalar(usize, inspected, request.from) == null) {
+            if (state.inspects >= max_inspects) return .{ .code = "inspect_limit", .field = "inspect", .reason = "No new inspection windows remain. Reopen an earlier window, record, or report." };
+            source.inspected_from[source.inspected_count] = request.from;
+            source.inspected_count += 1;
+            state.inspects += 1;
+        }
         source.window_from = request.from;
         source.window_limit = 64;
         source.active_round = turn.round;
-        const inspected = source.inspected_from[0..source.inspected_count];
-        if (std.mem.findScalar(usize, inspected, request.from) == null) {
-            source.inspected_from[source.inspected_count] = request.from;
-            source.inspected_count += 1;
-        }
-        state.inspects += 1;
     } else if (reply.record) |batch| {
         if (state.records >= max_record_actions) return .{ .code = "record_limit", .field = "record", .reason = "No record actions remain. Report using saved findings." };
         if (batch.len == 0) return .{ .code = "empty_record", .field = "record", .reason = "Submit at least one finding or report." };
@@ -1697,11 +1921,12 @@ fn renderExplore(
         links.deinit(allocator);
     }
     switch (outcome) {
-        .report => try writeOverview(allocator, &out, &links, plan, order, report, sources, state.findings.items, source_stop),
+        .report => try writeOverview(allocator, &out, &links, plan, order, report, sources, state.findings.items),
         .failure => |message| try out.writer.writeAll(message),
     }
     try out.writer.writeAll(Reply.archive_boundary);
     if (outcome == .failure) try out.writer.print("Incomplete research\n{s}\n\n", .{outcome.failure});
+    if (source_stop) |stop| try out.writer.print("{s}\n\n", .{stop});
     try writeResearchArchive(allocator, &out, &links, plan, order, report, sources, state.findings.items, candidates, state.revisions.items);
     const reply_text = try out.toOwnedSlice();
     errdefer allocator.free(reply_text);
@@ -1717,7 +1942,6 @@ fn writeOverview(
     report: ExploreReport,
     sources: []const Source,
     findings: []const ResearchFinding,
-    source_stop: ?[]const u8,
 ) !void {
     const writer = &out.writer;
     const progress = report.progress.?;
@@ -1726,19 +1950,24 @@ fn writeOverview(
     } else false;
     const show_current = current_has_readings or (order.len == 0 and progress.status == .answered);
     const current_title = if (current_has_readings) plan.question else progress.text;
+    var topic_gap = false;
     for (order, 1..) |id, number| {
-        try writeTopic(allocator, out, links, number, id, plan.branches[id - 1].title, report, sources, findings);
+        if (!try writeTopic(allocator, out, links, number, id, plan.branches[id - 1].title, report, sources, findings)) topic_gap = true;
     }
     if (show_current)
-        try writeTopic(allocator, out, links, order.len + 1, null, current_title, report, sources, findings);
+        _ = try writeTopic(allocator, out, links, order.len + 1, null, current_title, report, sources, findings);
 
-    if (progress.status == .open) {
+    // Source-seeking overviews show reading tips and topic gaps. The research
+    // summary is preserved in the archive.
+    if (progress.status == .open and !plan.needs_sources and order.len == 0 and report.readings.len == 0) {
         if (out.written().len != 0) try writer.writeAll("\n\n");
         try writer.writeAll(progress.text);
     }
-    if (report.readings.len == 0 and plan.needs_sources) {
+    if (report.readings.len == 0 and plan.needs_sources and order.len == 0) {
         if (out.written().len != 0) try writer.writeAll("\n\n");
-        try writer.writeAll(source_stop orelse "No suitable reading was verified.");
+        try writer.writeAll("No reading recommendation this time.");
+    } else if (report.readings.len != 0 and progress.status == .open and !topic_gap) {
+        try writer.writeAll("\n\nSome parts still need a suitable reading.");
     }
 }
 
@@ -1752,7 +1981,7 @@ fn writeTopic(
     report: ExploreReport,
     sources: []const Source,
     findings: []const ResearchFinding,
-) !void {
+) !bool {
     const writer = &out.writer;
     if (number != 1) try writer.writeAll("\n\n");
     try writer.print("{d}. {s}", .{ number, std.mem.trim(u8, title, " \t") });
@@ -1777,6 +2006,10 @@ fn writeTopic(
             try writeReferenceLink(allocator, out, links, source.url, label);
         }
     }
+    const has_reading = shown.count() != 0;
+    if (branch != null and !has_reading)
+        try writer.writeAll("\n   - No reading recommendation for this topic yet.");
+    return has_reading;
 }
 
 fn writeResearchArchive(
@@ -1955,4 +2188,55 @@ fn writeReferenceFindings(writer: *std.Io.Writer, source: Source, findings: []co
             try writer.print("\n      [S{d}:P{d}] {s}", .{ item.source, item.passage, original });
         }
     }
+}
+
+test "Expand shows reading suggestions and topic gaps, with research notes in the archive" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const mem = arena.allocator();
+    const project = "https://example.org/project/src/caller.cpp";
+    var state: ResearchState = .{
+        .draft = .{
+            .question = "Find build instructions and a real error-handling example",
+            .current_understanding = "The user is studying the current toolchain.",
+            .needs_sources = true,
+            .branches = &.{
+                .{ .title = "Build commands", .why = "Find official instructions for this release." },
+                .{ .title = "Error handling in a project", .why = "See how real callers check the API." },
+            },
+            .start_here = 1,
+        },
+    };
+    const document = try evidence.index(mem, "The caller checks the returned status before continuing.");
+    try state.findings.append(mem, .{ .question = "What does the caller check?", .conclusion = document.text, .evidence = &.{.{ .source = 1, .passage = 1 }} });
+    const sources = [_]Source{.{ .id = 1, .url = project, .title = "caller.cpp", .document = document }};
+    const summary = "Finding 3 explains the call. The current context lacks a passage for build commands.";
+    const report: ExploreReport = .{
+        .outline = &.{ 1, 2 },
+        .progress = .{ .status = .open, .text = summary, .findings = &.{1} },
+        .readings = &.{.{ .branch = 2, .finding = 1, .source = 1, .read_for = "Read caller.cpp to see where the project checks the return status." }},
+    };
+    try std.testing.expect(validateReport(report, &state) == null);
+    const reply = try renderExplore(std.testing.allocator, &state, .{ .report = report }, &sources, &.{}, "Web reading limit reached.");
+    defer reply.deinit(std.testing.allocator);
+    try std.testing.expect(std.mem.find(u8, reply.visibleText(), "Build commands\n   - No reading recommendation for this topic yet.") != null);
+    try std.testing.expect(std.mem.find(u8, reply.visibleText(), "Read caller.cpp to see where the project checks the return status.") != null);
+    try std.testing.expect(std.mem.find(u8, reply.visibleText(), "current context") == null);
+    try std.testing.expect(std.mem.find(u8, reply.visibleText(), "Finding 3") == null);
+    try std.testing.expect(std.mem.find(u8, reply.visibleText(), "Web reading limit") == null);
+    try std.testing.expect(std.mem.find(u8, reply.archivedText().?, summary) != null);
+    try std.testing.expect(std.mem.find(u8, reply.archivedText().?, "Web reading limit reached.") != null);
+    try std.testing.expectEqualStrings(project, reply.links[0].url);
+    try std.testing.expect(reply.links[0].end <= reply.visibleText().len);
+}
+
+test "Expand keeps a standalone explanation visible when no reading is requested" {
+    const state: ResearchState = .{
+        .draft = .{ .question = "What is a return value?", .current_understanding = "Introduction", .needs_sources = false, .branches = &.{} },
+    };
+    const explanation = "A return value is the result a function passes back to its caller.";
+    const report: ExploreReport = .{ .outline = &.{}, .progress = .{ .status = .answered, .text = explanation } };
+    const reply = try renderExplore(std.testing.allocator, &state, .{ .report = report }, &.{}, &.{}, null);
+    defer reply.deinit(std.testing.allocator);
+    try std.testing.expect(std.mem.find(u8, reply.visibleText(), explanation) != null);
 }
