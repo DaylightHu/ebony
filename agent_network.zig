@@ -41,6 +41,7 @@ pub const Config = struct {
         max_output_tokens: u32 = default_max_output_tokens,
         model_output_limits: std.json.ArrayHashMap(u32) = .{},
         trace: bool = false,
+        trace_content: bool = false,
     } = .{},
     knowledge: knowledge.Config = .{},
     websearch: struct {
@@ -98,11 +99,20 @@ const FetchedPage = struct {
 
 pub const FetchTrace = struct {
     http_status: ?u16 = null,
+    reported_http_status: ?u16 = null,
+    failure_stage: ?enum { navigation, http, decode, blocked, extraction } = null,
+    stdout_bytes: ?usize = null,
+    parse_error: ?[]const u8 = null,
+    parse_offset: ?u64 = null,
+    stdout_prefix: ?[]const u8 = null,
+    capture_invalid_stdout: bool = false,
     resolved_url: ?[]const u8 = null,
     content_type: ?[]const u8 = null,
     exit_code: ?u8 = null,
     error_message: ?[]const u8 = null,
     stderr: ?[]const u8 = null,
+    body_limit: ?usize = null,
+    truncated: ?bool = null,
 };
 
 pub const FetchBackend = union(FetchProvider) {
@@ -148,6 +158,7 @@ pub const FetchBackend = union(FetchProvider) {
                 var response: HttpResponse = .{};
                 const body = postJson(client, connection.uri, connection.bearer, payload, response_buffer, &response) catch |err| {
                     if (response.status) |status| trace.http_status = @backingInt(status);
+                    trace.failure_stage = if (response.status != null) .http else .navigation;
                     const ApiError = struct { @"error": ?struct { message: ?[]const u8 = null } = null };
                     const api_error = std.json.parseFromSliceLeaky(ApiError, allocator, response.error_body, .{
                         .ignore_unknown_fields = true,
@@ -160,9 +171,11 @@ pub const FetchBackend = union(FetchProvider) {
                 return std.json.parseFromSliceLeaky(FetchedPage, allocator, body, .{
                     .ignore_unknown_fields = true,
                     .allocate = .alloc_always,
-                }) catch |err| switch (err) {
-                    error.OutOfMemory => error.OutOfMemory,
-                    else => error.InvalidFetchResponse,
+                }) catch |err| {
+                    if (err == error.OutOfMemory) return err;
+                    trace.failure_stage = .decode;
+                    trace.parse_error = @errorName(err);
+                    return error.InvalidFetchResponse;
                 };
             },
             .lightpanda => |browser| return readLightpanda(allocator, client.allocator, client.io, browser, url, trace),
@@ -175,6 +188,8 @@ const Lightpanda = struct {
     environ: std.process.Environ.Map,
 };
 
+const lightpanda_body_limit = 262144;
+
 fn readLightpanda(
     allocator: std.mem.Allocator,
     gpa: std.mem.Allocator,
@@ -183,6 +198,7 @@ fn readLightpanda(
     url: []const u8,
     trace: *FetchTrace,
 ) !FetchedPage {
+    trace.body_limit = lightpanda_body_limit;
     const output = std.process.run(gpa, io, .{
         .argv = &.{
             browser.executable,     "fetch",
@@ -190,17 +206,20 @@ fn readLightpanda(
             "--dump",               "markdown",
             "--strip-mode",         "clutter",
             "--fail-on-http-error", "--json",
-            "--dump-max-bytes",     "262144",
+            "--dump-max-bytes",     std.fmt.comptimePrint("{d}", .{lightpanda_body_limit}),
             url,
         },
         .environ_map = &browser.environ,
         .stdout_limit = .limited(2 * 1024 * 1024),
         .stderr_limit = .limited(64 * 1024),
         .timeout = (std.Io.Timeout{ .duration = .{ .clock = .awake, .raw = .fromSeconds(20) } }).toDeadline(io),
-    }) catch |err| switch (err) {
-        error.FileNotFound => return error.LightpandaNotFound,
-        error.Timeout => return error.LightpandaTimedOut,
-        else => return err,
+    }) catch |err| {
+        trace.failure_stage = .navigation;
+        return switch (err) {
+            error.FileNotFound => error.LightpandaNotFound,
+            error.Timeout => error.LightpandaTimedOut,
+            else => err,
+        };
     };
     defer gpa.free(output.stdout);
     defer gpa.free(output.stderr);
@@ -211,10 +230,19 @@ fn readLightpanda(
     }
     const exit_code = switch (output.term) {
         .exited => |code| code,
-        else => return error.LightpandaTerminated,
+        else => {
+            trace.failure_stage = .navigation;
+            return error.LightpandaTerminated;
+        },
     };
-    trace.exit_code = exit_code;
+    return parseLightpandaResult(allocator, output.stdout, exit_code, trace);
+}
 
+// Crawl4AI's CrawlResult keeps transport status, browser failure and parsed
+// content separate. Preserve those distinctions in the Lightpanda adapter.
+fn parseLightpandaResult(allocator: std.mem.Allocator, stdout: []const u8, exit_code: u8, trace: *FetchTrace) !FetchedPage {
+    trace.exit_code = exit_code;
+    trace.stdout_bytes = stdout.len;
     const Response = struct {
         title: ?[]const u8 = null,
         content: ?[]const u8 = null,
@@ -223,18 +251,32 @@ fn readLightpanda(
         headers: []const struct { name: []const u8, value: []const u8 } = &.{},
         @"error": ?[]const u8 = null,
         terminated: bool = false,
+        truncated: ?bool = null,
         bot_challenge: ?std.json.Value = null,
     };
-    const page = std.json.parseFromSliceLeaky(Response, allocator, output.stdout, .{
+    var scanner = std.json.Scanner.initCompleteInput(allocator, stdout);
+    defer scanner.deinit();
+    var diagnostics: std.json.Diagnostics = .{};
+    scanner.enableDiagnostics(&diagnostics);
+    const page = std.json.parseFromTokenSourceLeaky(Response, allocator, &scanner, .{
         .ignore_unknown_fields = true,
         .allocate = .alloc_always,
     }) catch |err| {
         if (err == error.OutOfMemory) return err;
+        trace.failure_stage = .decode;
+        trace.parse_error = @errorName(err);
+        trace.parse_offset = diagnostics.getByteOffset();
+        if (trace.capture_invalid_stdout) {
+            const prefix = utf8Prefix(stdout, 4096);
+            if (std.unicode.utf8ValidateSlice(prefix)) trace.stdout_prefix = try allocator.dupe(u8, prefix);
+        }
         return if (exit_code != 0) error.LightpandaFailed else error.InvalidFetchResponse;
     };
     // Lightpanda reports 0 when navigation did not get an HTTP response.
     trace.http_status = if (page.http_status == 0) null else page.http_status;
+    trace.reported_http_status = page.http_status;
     trace.resolved_url = page.url;
+    trace.truncated = page.truncated;
     trace.error_message = page.@"error";
     for (page.headers) |header| {
         if (std.ascii.eqlIgnoreCase(header.name, "content-type")) {
@@ -243,13 +285,52 @@ fn readLightpanda(
         }
     }
     if (trace.http_status) |status| {
-        if (status >= 400) return error.FetchHttpError;
+        if (status >= 400) {
+            trace.failure_stage = .http;
+            return error.FetchHttpError;
+        }
     }
-    if (exit_code != 0 or page.@"error" != null or page.terminated) return error.LightpandaFailed;
-    if (page.bot_challenge != null) return error.LightpandaPageBlocked;
-    const status = trace.http_status orelse return error.InvalidFetchResponse;
-    if (status < 200 or status >= 300) return error.FetchHttpError;
-    return .{ .title = page.title orelse "", .content = page.content orelse "" };
+    if (page.bot_challenge != null) {
+        trace.failure_stage = .blocked;
+        return error.LightpandaPageBlocked;
+    }
+    if (exit_code != 0 or page.@"error" != null or page.terminated or trace.http_status == null) {
+        trace.failure_stage = .navigation;
+        return error.LightpandaFailed;
+    }
+    const status = trace.http_status.?;
+    if (status < 200 or status >= 300) {
+        trace.failure_stage = .http;
+        return error.FetchHttpError;
+    }
+    const body = page.content orelse "";
+    if (std.mem.trim(u8, body, " \t\r\n").len == 0) {
+        trace.failure_stage = .extraction;
+        return error.EmptyContent;
+    }
+    return .{ .title = page.title orelse "", .content = body };
+}
+
+test "a crawler response separates navigation, decoding, HTTP, and empty extraction" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const mem = arena.allocator();
+    var trace: FetchTrace = .{};
+    try std.testing.expectError(error.InvalidFetchResponse, parseLightpandaResult(mem, "not JSON", 0, &trace));
+    try std.testing.expect(trace.failure_stage == .decode and trace.parse_error != null and trace.parse_offset != null and trace.stdout_bytes == 8);
+    try std.testing.expect(trace.stdout_prefix == null);
+    trace = .{ .capture_invalid_stdout = true };
+    try std.testing.expectError(error.InvalidFetchResponse, parseLightpandaResult(mem, "not JSON", 0, &trace));
+    try std.testing.expectEqualStrings("not JSON", trace.stdout_prefix.?);
+    trace = .{};
+    try std.testing.expectError(error.LightpandaFailed, parseLightpandaResult(mem, "{\"http_status\":0,\"error\":\"CouldntConnect\"}", 0, &trace));
+    try std.testing.expect(trace.failure_stage == .navigation and trace.reported_http_status == 0 and trace.http_status == null);
+    trace = .{};
+    try std.testing.expectError(error.FetchHttpError, parseLightpandaResult(mem, "{\"http_status\":404}", 1, &trace));
+    try std.testing.expect(trace.failure_stage == .http and trace.http_status == 404);
+    trace = .{};
+    try std.testing.expectError(error.EmptyContent, parseLightpandaResult(mem, "{\"http_status\":200,\"content\":\"  \"}", 0, &trace));
+    try std.testing.expect(trace.failure_stage == .extraction and trace.http_status == 200);
 }
 
 pub fn traceEvent(io: std.Io, event: anytype) void {
